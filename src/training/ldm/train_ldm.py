@@ -50,7 +50,10 @@ if __name__ == "__main__":
     model.vae.to(memory_format=torch.channels_last)
     model.init_ema() 
 
-    optimizer = torch.optim.AdamW(model.unet.parameters(), lr=LR, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW([
+        {'params': model.unet.parameters(), 'lr': LR},
+        {'params': model.vae.decoder.parameters(), 'lr': LR * 0.1}
+    ], weight_decay=1e-2)
     lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=1e-6)
 
     os.makedirs(os.path.join(root_dir, 'checkpoints', 'ldm'), exist_ok=True)
@@ -60,6 +63,7 @@ if __name__ == "__main__":
 
     for epoch in range(NUM_EPOCHS):
         model.unet.train()
+        model.vae.decoder.train()
         train_loss_sum = 0.0
         train_steps = 0
         optimizer.zero_grad()
@@ -71,7 +75,7 @@ if __name__ == "__main__":
             labels = labels.to(DEVICE, non_blocking=True)
 
             with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=USE_BFLOAT16):
-                loss = model(images, labels=labels)
+                loss = model(images, labels=labels, step_count=train_steps)
                 loss = loss / GRADIENT_ACCUMULATION_STEPS
 
             loss.backward()
@@ -79,6 +83,7 @@ if __name__ == "__main__":
 
             if accumulation_counter % GRADIENT_ACCUMULATION_STEPS == 0:
                 torch.nn.utils.clip_grad_norm_(model.unet.parameters(), MAX_GRAD_NORM)
+                torch.nn.utils.clip_grad_norm_(model.vae.decoder.parameters(), MAX_GRAD_NORM)
                 optimizer.step()
                 optimizer.zero_grad()
                 model.update_ema()  
@@ -105,14 +110,13 @@ if __name__ == "__main__":
                     images = images.to(DEVICE, non_blocking=True, memory_format=torch.channels_last)
                     labels = labels.to(DEVICE, non_blocking=True)
                     with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=USE_BFLOAT16):
-                        loss = model(images, labels=labels)
+                        loss = model(images, labels=labels, step_count=val_steps)
                     val_loss_sum += loss.item()
                     val_steps += 1
 
             avg_val_loss = val_loss_sum / val_steps
             print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f}")
 
-            # --- Sıfırdan üretim (CFG + DDIM) ---
             model.unet.eval()
             use_ema = (epoch + 1) >= 10 
             young_labels = torch.zeros(4, dtype=torch.long, device=DEVICE)
@@ -166,6 +170,7 @@ if __name__ == "__main__":
                     'unet_state_dict': model.unet.state_dict(),
                     'ema_unet_state_dict': model.ema_unet.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
+                    'vae_decoder_state_dict': model.vae.decoder.state_dict(),
                     'val_loss': avg_val_loss,
                 }, os.path.join(root_dir, 'checkpoints', 'ldm', 'best_model_v2.pt'))
                 print(f"  ✓ Best model saved (val_loss: {avg_val_loss:.4f})")
@@ -178,6 +183,7 @@ if __name__ == "__main__":
                 'unet_state_dict': model.unet.state_dict(),
                 'ema_unet_state_dict': model.ema_unet.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
+                'vae_decoder_state_dict': model.vae.decoder.state_dict(),
             }, os.path.join(root_dir, 'checkpoints', 'ldm', f'checkpoint_epoch_{epoch+1}.pt'))
 
     print("Eğitim tamamlandı!")

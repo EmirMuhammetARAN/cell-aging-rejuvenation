@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 from diffusers import UNet2DModel, AutoencoderKL, DDPMScheduler, DDIMScheduler
 from copy import deepcopy
+import torch.nn.functional as F
 
 class CellLDM(nn.Module):
     def __init__(self, num_classes=2, cfg_drop_prob=0.15):
@@ -34,7 +35,7 @@ class CellLDM(nn.Module):
             ),
             attention_head_dim=8,
             norm_num_groups=32,
-            num_class_embeds=num_classes + 1,  # +1 for unconditional (drop) class
+            num_class_embeds=num_classes + 1,   
         )
         
         self.train_scheduler = DDPMScheduler(
@@ -53,8 +54,8 @@ class CellLDM(nn.Module):
             prediction_type="epsilon",
             clip_sample=False,
         )
-        
         self.vae.requires_grad_(False)
+
         self.scaling_factor = 0.18215
         
         self.ema_unet = None
@@ -78,7 +79,6 @@ class CellLDM(nn.Module):
         latents = latent_dist.sample() * self.scaling_factor
         return latents
 
-    @torch.no_grad()
     def decode(self, latents):
         latents = latents / self.scaling_factor
         image = self.vae.decode(latents).sample
@@ -91,14 +91,13 @@ class CellLDM(nn.Module):
                                    (latents.shape[0],), device=latents.device).long()
         noisy_latents = self.train_scheduler.add_noise(latents, noise, timesteps)
         
-        # CFG: %15 olasılıkla label'ı unconditional yap
         if labels is not None and self.training:
             drop_mask = torch.rand(labels.shape[0], device=labels.device) < self.cfg_drop_prob
             labels = labels.clone()
-            labels[drop_mask] = self.num_classes  # unconditional class index
+            labels[drop_mask] = self.num_classes 
         
         noise_pred = self.unet(noisy_latents, timesteps, class_labels=labels).sample
-        loss = nn.functional.mse_loss(noise_pred, noise)
+        loss = F.mse_loss(noise_pred, noise)
         return loss
 
     @torch.no_grad()
@@ -111,14 +110,12 @@ class CellLDM(nn.Module):
         
         self.inference_scheduler.set_timesteps(num_steps)
         
-        # Unconditional label (CFG için)
         uncond_labels = torch.full((num_samples,), self.num_classes, dtype=torch.long, device=device)
         
         for t in self.inference_scheduler.timesteps:
             t_batch = t.unsqueeze(0).repeat(num_samples).to(device)
             
             if guidance_scale > 1.0 and labels is not None:
-                # CFG: conditional + unconditional forward pass
                 noise_pred_cond = unet(latents, t_batch, class_labels=labels).sample
                 noise_pred_uncond = unet(latents, t_batch, class_labels=uncond_labels).sample
                 noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
@@ -134,9 +131,6 @@ class CellLDM(nn.Module):
     @torch.no_grad()
     def translate(self, images, target_labels, strength=0.6, num_steps=50, 
                   use_ema=True, guidance_scale=3.0):
-        """
-        SDEdit-style translation: kaynak görüntüyü hedef sınıfa dönüştürür.
-        """
         unet = self.ema_unet if (use_ema and self.ema_unet is not None) else self.unet
         unet.eval()
         
@@ -145,18 +139,14 @@ class CellLDM(nn.Module):
         self.inference_scheduler.set_timesteps(num_steps)
         timesteps = self.inference_scheduler.timesteps
         
-        # strength'e göre hangi timestep'ten başlanacağını hesapla
         start_step = int(len(timesteps) * (1 - strength))
         t_start = timesteps[start_step]
         
-        # Latent'e o seviyeye kadar noise ekle
         noise = torch.randn_like(latents)
         noisy_latents = self.inference_scheduler.add_noise(latents, noise, t_start)
         
-        # Unconditional label (CFG için)
         uncond_labels = torch.full((images.shape[0],), self.num_classes, dtype=torch.long, device=images.device)
         
-        # Hedef label ile geri denoise et
         for t in timesteps[start_step:]:
             t_batch = t.unsqueeze(0).repeat(images.shape[0]).to(images.device)
             
