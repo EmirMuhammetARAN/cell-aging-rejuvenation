@@ -10,7 +10,7 @@ from src.data.cropper import Cropper
 from src.data.parser import Parser
 
 RAW_PATH = os.path.join(root_dir, "data", "raw")
-PROCESSED_PATH = os.path.join(root_dir, "data", "processed_v2")
+PROCESSED_PATH = os.path.join(root_dir, "data", "processed_v4")
 CROP_SIZE = 512
 
 SUBSETS = ["train", "val", "test"]
@@ -24,10 +24,11 @@ for subset in SUBSETS:
     if os.path.exists(json_path):
         parser = Parser(json_path)
         parsed_cells = parser.parse()
-        print(f"Parsed {len(parsed_cells)} cells from {json_path}")
+        print(f"Parsed {len(parsed_cells)} cells from {subset}")
 
         cropper = Cropper(subset_raw_path, subset_processed_path, CROP_SIZE)
         cropper.crop(parsed_cells)
-        print(f"Cropped and saved cells for {subset} subset.")
     else:
         print(f"Warning: {json_path} not found. Skipping {subset} subset.")
+
+print("\n✓ Tüm subset'ler işlendi!")

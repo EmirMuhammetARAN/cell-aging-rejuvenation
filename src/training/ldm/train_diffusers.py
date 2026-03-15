@@ -23,12 +23,12 @@ torch._dynamo.config.cache_size_limit = 64
 
 if __name__ == "__main__":
 
-    BATCH_SIZE = 2
+    BATCH_SIZE = 4
     VAL_BATCH_SIZE = 1
     NUM_EPOCHS = 200
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
     LR = 1e-4
-    GRADIENT_ACCUMULATION_STEPS = 8
+    GRADIENT_ACCUMULATION_STEPS = 4
     USE_BFLOAT16 = True
     MAX_GRAD_NORM = 1.0
     VAL_FREQ = 5
