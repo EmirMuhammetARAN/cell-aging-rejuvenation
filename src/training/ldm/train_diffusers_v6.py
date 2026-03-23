@@ -1,10 +1,10 @@
 import os, sys
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-os.environ.setdefault("TORCH_LOGS", "-dynamo,-inductor")
-os.environ.setdefault("HF_HUB_OFFLINE", "0")
-os.environ.setdefault("HF_DATASETS_OFFLINE", "0")
-os.environ.setdefault("CUDA_LAUNCH_BLOCKING", "0")
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4294967296")
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
+os.environ["TORCH_LOGS"] = "-dynamo,-inductor"
+os.environ["HF_HUB_OFFLINE"] = "0"
+os.environ["HF_DATASETS_OFFLINE"] = "0"
+os.environ["CUDA_LAUNCH_BLOCKING"] = "0"
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4294967296"
 
 import torch
 from torchvision import transforms
@@ -16,7 +16,7 @@ root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(curre
 sys.path.insert(0, root_dir)
 
 from models.ldm.ldm_dataset import LDMDataset
-from models.ldm.model_diffusers import CellLDM
+from models.ldm.model import CellLDM
 
 from tqdm import tqdm
 
@@ -26,16 +26,16 @@ torch.backends.cudnn.allow_tf32 = True
 torch.set_float32_matmul_precision('medium')
 torch._dynamo.config.cache_size_limit = 64
 
-EXPERIMENT_NAME = "v6_tightcrop"
+EXPERIMENT_NAME = "v6_tightcrop_lpips"  
 
 if __name__ == "__main__":
 
     BATCH_SIZE = 4
     VAL_BATCH_SIZE = 1
-    NUM_EPOCHS = 200
+    NUM_EPOCHS = 140
     WARMUP_EPOCHS = 5
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
-    LR_LORA = 1e-4
+    LR_LORA = 5e-5 
     LR_EMBED = 5e-5
     GRADIENT_ACCUMULATION_STEPS = 4
     USE_BFLOAT16 = True
@@ -51,14 +51,13 @@ if __name__ == "__main__":
 
     import gc, glob
 
-    model = CellLDM(num_classes=2, lpips_weight=LPIPS_WEIGHT)
+    model = CellLDM(lpips_weight=LPIPS_WEIGHT, use_lpips=True) 
     model.to(DEVICE, memory_format=torch.channels_last)
     model.vae.to(memory_format=torch.channels_last)
     model.init_ema() 
 
     optimizer = torch.optim.AdamW([
         {'params': filter(lambda p: p.requires_grad, model.unet.parameters()), 'lr': LR_LORA},
-        {'params': model.class_embed.parameters(), 'lr': LR_EMBED},
     ], weight_decay=1e-2, betas=(0.9, 0.999), eps=1e-8)
 
     warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
@@ -78,31 +77,20 @@ if __name__ == "__main__":
     best_val_loss = float('inf')
     start_epoch = 0
 
-    checkpoints = glob.glob(os.path.join(CHECKPOINT_DIR, f'checkpoint_{EXPERIMENT_NAME}_epoch_*.pt'))
-    if checkpoints:
-        latest_checkpoint = max(checkpoints, key=lambda x: int(x.split('_epoch_')[-1].split('.pt')[0]))
-        print(f"Loading checkpoint: {latest_checkpoint}")
-        checkpoint = torch.load(latest_checkpoint, map_location='cpu')
-        model.unet.load_state_dict(checkpoint['unet_state_dict'])
+    checkpoint_path = os.path.join(CHECKPOINT_DIR, 'best_model_v2.pt')
+    if os.path.exists(checkpoint_path):
+        print(f"Loading checkpoint: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        model.unet.load_state_dict(checkpoint['unet_state_dict'], strict=True)
         if 'ema_unet_state_dict' in checkpoint:
-            model.ema_unet.load_state_dict(checkpoint['ema_unet_state_dict'])
-        model.class_embed.load_state_dict(checkpoint['class_embed_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        if 'lr_scheduler_state_dict' in checkpoint:
-            lr_scheduler.load_state_dict(checkpoint['lr_scheduler_state_dict'])
-        start_epoch = checkpoint['epoch']
+            model.ema_unet.load_state_dict(checkpoint['ema_unet_state_dict'], strict=True)
+        start_epoch = checkpoint['epoch'] 
+        best_val_loss = checkpoint.get('val_loss', float('inf'))
         del checkpoint
         gc.collect()
-        
-        best_model_path = os.path.join(CHECKPOINT_DIR, f'best_model_{EXPERIMENT_NAME}.pt')
-        if os.path.exists(best_model_path):
-            best_checkpoint = torch.load(best_model_path, map_location='cpu')
-            best_val_loss = best_checkpoint.get('val_loss', float('inf'))
-            del best_checkpoint
-            gc.collect()
-            print(f"Resumed best validation loss: {best_val_loss:.4f}")
-            
         print(f"Resuming training from epoch {start_epoch + 1}")
+    else:
+        print(f"Warning: Checkpoint not found at {checkpoint_path}")
 
     train_dataset = LDMDataset(root_dir=root_dir, split='train', transform=transform, data_version='processed_v6')
     val_dataset = LDMDataset(root_dir=root_dir, split='test', transform=transform, data_version='processed_v6')
@@ -136,7 +124,6 @@ if __name__ == "__main__":
 
             if accumulation_counter % GRADIENT_ACCUMULATION_STEPS == 0:
                 torch.nn.utils.clip_grad_norm_(model.unet.parameters(), MAX_GRAD_NORM)
-                torch.nn.utils.clip_grad_norm_(model.class_embed.parameters(), MAX_GRAD_NORM)
                 optimizer.step()
                 optimizer.zero_grad()
                 model.update_ema()  
@@ -147,7 +134,6 @@ if __name__ == "__main__":
 
         if accumulation_counter % GRADIENT_ACCUMULATION_STEPS != 0:
             torch.nn.utils.clip_grad_norm_(model.unet.parameters(), MAX_GRAD_NORM)
-            torch.nn.utils.clip_grad_norm_(model.class_embed.parameters(), MAX_GRAD_NORM)
             optimizer.step()
             optimizer.zero_grad()
             model.update_ema()
@@ -229,7 +215,6 @@ if __name__ == "__main__":
                     'unet_state_dict': model.unet.state_dict(),
                     'ema_unet_state_dict': model.ema_unet.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
-                    'class_embed_state_dict': model.class_embed.state_dict(),
                     'val_loss': avg_val_loss,
                     'lr_scheduler_state_dict': lr_scheduler.state_dict(),
                 }, os.path.join(CHECKPOINT_DIR, f'best_model_{EXPERIMENT_NAME}.pt'))
@@ -244,7 +229,6 @@ if __name__ == "__main__":
                 'unet_state_dict': model.unet.state_dict(),
                 'ema_unet_state_dict': model.ema_unet.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
-                'class_embed_state_dict': model.class_embed.state_dict(),
                 'lr_scheduler_state_dict': lr_scheduler.state_dict(),
             }, ckpt_path)
             print(f"  ✓ Checkpoint kaydedildi: epoch_{epoch+1}.pt")

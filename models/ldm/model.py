@@ -2,19 +2,18 @@ import torch
 import torch.nn as nn
 from diffusers import UNet2DModel, AutoencoderKL, DDPMScheduler, DDIMScheduler
 from copy import deepcopy
-import torch.nn.functional as F
 
 class CellLDM(nn.Module):
     def __init__(self, num_classes=2, cfg_drop_prob=0.15):
         super().__init__()
-        
+
         self.vae = AutoencoderKL.from_pretrained(
             "stabilityai/sd-vae-ft-mse"
         )
-        
+
         self.num_classes = num_classes
         self.cfg_drop_prob = cfg_drop_prob
-        
+
         self.unet = UNet2DModel(
             sample_size=64,
             in_channels=4,
@@ -35,9 +34,9 @@ class CellLDM(nn.Module):
             ),
             attention_head_dim=8,
             norm_num_groups=32,
-            num_class_embeds=num_classes + 1,   
+            num_class_embeds=num_classes + 1,  
         )
-        
+
         self.train_scheduler = DDPMScheduler(
             num_train_timesteps=1000,
             beta_schedule="scaled_linear",
@@ -45,7 +44,7 @@ class CellLDM(nn.Module):
             beta_end=0.012,
             prediction_type="epsilon",
         )
-        
+
         self.inference_scheduler = DDIMScheduler(
             num_train_timesteps=1000,
             beta_schedule="scaled_linear",
@@ -54,31 +53,32 @@ class CellLDM(nn.Module):
             prediction_type="epsilon",
             clip_sample=False,
         )
-        self.vae.requires_grad_(False)
-
-        self.scaling_factor = 0.18215
         
+        self.vae.requires_grad_(False)
+        self.scaling_factor = 0.18215
+
         self.ema_unet = None
         self.ema_decay = 0.999
-    
+
     def init_ema(self):
         self.ema_unet = deepcopy(self.unet)
         self.ema_unet.requires_grad_(False)
         self.ema_unet.eval()
-    
+
     @torch.no_grad()
     def update_ema(self):
         if self.ema_unet is None:
             return
         for ema_param, param in zip(self.ema_unet.parameters(), self.unet.parameters()):
             ema_param.data.mul_(self.ema_decay).add_(param.data, alpha=1.0 - self.ema_decay)
-    
+
     @torch.no_grad()
     def encode(self, x):
         latent_dist = self.vae.encode(x).latent_dist
         latents = latent_dist.sample() * self.scaling_factor
         return latents
 
+    @torch.no_grad()
     def decode(self, latents):
         latents = latents / self.scaling_factor
         image = self.vae.decode(latents).sample
@@ -94,10 +94,10 @@ class CellLDM(nn.Module):
         if labels is not None and self.training:
             drop_mask = torch.rand(labels.shape[0], device=labels.device) < self.cfg_drop_prob
             labels = labels.clone()
-            labels[drop_mask] = self.num_classes 
-        
+            labels[drop_mask] = self.num_classes  
+
         noise_pred = self.unet(noisy_latents, timesteps, class_labels=labels).sample
-        loss = F.mse_loss(noise_pred, noise)
+        loss = nn.functional.mse_loss(noise_pred, noise)
         return loss
 
     @torch.no_grad()
@@ -105,11 +105,11 @@ class CellLDM(nn.Module):
                guidance_scale=3.0, num_steps=50):
         unet = self.ema_unet if (use_ema and self.ema_unet is not None) else self.unet
         unet.eval()
-        
+
         latents = torch.randn(num_samples, 4, 64, 64, device=device)
-        
+
         self.inference_scheduler.set_timesteps(num_steps)
-        
+
         uncond_labels = torch.full((num_samples,), self.num_classes, dtype=torch.long, device=device)
         
         for t in self.inference_scheduler.timesteps:
@@ -123,7 +123,7 @@ class CellLDM(nn.Module):
                 noise_pred = unet(latents, t_batch, class_labels=labels).sample
             
             latents = self.inference_scheduler.step(noise_pred, t, latents).prev_sample
-        
+
         images = self.decode(latents)
         images = (images.clamp(-1, 1) + 1) / 2
         return images
@@ -133,20 +133,20 @@ class CellLDM(nn.Module):
                   use_ema=True, guidance_scale=3.0):
         unet = self.ema_unet if (use_ema and self.ema_unet is not None) else self.unet
         unet.eval()
-        
+
         latents = self.encode(images)
-        
+
         self.inference_scheduler.set_timesteps(num_steps)
         timesteps = self.inference_scheduler.timesteps
-        
+
         start_step = int(len(timesteps) * (1 - strength))
         t_start = timesteps[start_step]
-        
+
         noise = torch.randn_like(latents)
         noisy_latents = self.inference_scheduler.add_noise(latents, noise, t_start)
         
         uncond_labels = torch.full((images.shape[0],), self.num_classes, dtype=torch.long, device=images.device)
-        
+
         for t in timesteps[start_step:]:
             t_batch = t.unsqueeze(0).repeat(images.shape[0]).to(images.device)
             
@@ -158,7 +158,7 @@ class CellLDM(nn.Module):
                 noise_pred = unet(noisy_latents, t_batch, class_labels=target_labels).sample
             
             noisy_latents = self.inference_scheduler.step(noise_pred, t, noisy_latents).prev_sample
-        
+
         result = self.decode(noisy_latents)
         result = (result.clamp(-1, 1) + 1) / 2
         return result
