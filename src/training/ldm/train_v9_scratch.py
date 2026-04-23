@@ -31,20 +31,19 @@ EXPERIMENT_NAME = "v9_scratch_v6"
 
 if __name__ == "__main__":
 
-    BATCH_SIZE = 2
+    BATCH_SIZE = 4  
     VAL_BATCH_SIZE = 1
     NUM_EPOCHS = 150
     WARMUP_EPOCHS = 5
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
     LR = 1e-4
-    GRADIENT_ACCUMULATION_STEPS = 8
+    GRADIENT_ACCUMULATION_STEPS = 4  
     USE_BFLOAT16 = True
     MAX_GRAD_NORM = 1.0
     VAL_FREQ = 10
     CHECKPOINT_EPOCHS = (10, 25, 50, 75, 100, 125, 150) 
     LPIPS_WEIGHT = 0.03 
 
-    # Data augmentation (safe flips for microscopy)
     train_transform = transforms.Compose([
         transforms.RandomHorizontalFlip(),
         transforms.RandomVerticalFlip(),
@@ -57,8 +56,8 @@ if __name__ == "__main__":
         transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     ])
 
-    # SD VAE (pretrained, proven to work)
-    model = CellLDM(lpips_weight=LPIPS_WEIGHT) 
+    vae_path = os.path.join(root_dir, 'checkpoints', 'vae_finetuned', 'best')
+    model = CellLDM(lpips_weight=LPIPS_WEIGHT, vae_path=vae_path) 
     model.to(DEVICE, memory_format=torch.channels_last)
     model.vae.to(memory_format=torch.channels_last)
     model.init_ema() 
@@ -84,7 +83,6 @@ if __name__ == "__main__":
     best_val_loss = float('inf')
     start_epoch = 0
 
-    # Resume from checkpoint if exists
     resume_path = os.path.join(CHECKPOINT_DIR, f'best_model_{EXPERIMENT_NAME}.pt')
     if os.path.exists(resume_path):
         print(f"Resuming from: {resume_path}")
@@ -106,7 +104,6 @@ if __name__ == "__main__":
     else:
         print("Starting from scratch (no checkpoint found)")
 
-    # V6 Dataset (dynamic zoom)
     train_dataset = LDMDataset(root_dir=root_dir, split='train', transform=train_transform, data_version='processed_v6')
     val_dataset = LDMDataset(root_dir=root_dir, split='test', transform=val_transform, data_version='processed_v6')
 
