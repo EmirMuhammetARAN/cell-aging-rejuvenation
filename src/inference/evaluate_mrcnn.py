@@ -10,6 +10,12 @@ import numpy as np
 import skimage.io
 import time
 
+root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if root_dir not in sys.path:
+    sys.path.insert(0, root_dir)
+
+from src.utils import resolve_mrcnn_weights
+
 import mrcnn.model as modellib
 from mrcnn.config import Config
 
@@ -84,9 +90,8 @@ def compute_precision_recall_mask(gt_mask, pred_mask):
 
 
 def main():
-    root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     raw_path = os.path.join(root_dir, "data", "raw")
-    weights_path = os.path.join(root_dir, "fatma hoca", "mask_rcnn_object_0800.h5")
+    weights_path = resolve_mrcnn_weights(root_dir)
     
     config = InferenceConfig()
     

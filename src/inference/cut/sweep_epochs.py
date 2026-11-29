@@ -1,216 +1,279 @@
-"""
-CUT GAN: Sweep All Epoch Checkpoints and Evaluate Phenotypic Transition & Realism
-===================================================================================
-Iterates through all CUT GAN training epoch checkpoints (Epoch 10 to 200),
-generates bidirectional single-cell translations on the frozen held-out test cohort (N=645):
-  - Aging: 327 young cells -> senescent
-  - Rejuvenation: 318 senescent cells -> young
+"""CUT GAN: Sweep epoch checkpoints on processed_v5 and evaluate with ResNet-18 v2.5, PassageClock v3.5, and FID."""
 
-Computes:
-  - ResNet-18 Classifier Transition Accuracy (%) & Target Confidence (%)
-  - Fréchet Inception Distance (FID) vs. ground-truth test reference sets
-  - Overall Transition Accuracy (%) across both directions
-
-Saves full metrics to results/generated/cut_sweep/cut_sweep_metrics.json & .csv.
-"""
-
-import os
-import sys
+import argparse
 import gc
 import json
-import torch
+import os
+import sys
+
+import numpy as np
 import pandas as pd
+import torch
 from PIL import Image
-from torchvision import transforms
-from tqdm import tqdm
 from pytorch_fid import fid_score
+from torchvision import transforms
+from torchvision.transforms import functional as TF
+from tqdm import tqdm
 
 current_file = os.path.abspath(__file__)
 root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(current_file))))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-from models.cut.generator import CUTGenerator
 from models.classifier.classifier import Classifier
+from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
+from models.cut.generator import CUTGenerator
 
-torch.backends.cudnn.benchmark = True
-torch.backends.cuda.matmul.allow_tf32 = True
-DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+IMG_EXTS = (".jpg", ".jpeg", ".png")
 
-# Paths
-TEST_YOUNG = os.path.join(root_dir, 'data', 'processed_v5', 'val', 'young')
-TEST_SENES = os.path.join(root_dir, 'data', 'processed_v5', 'val', 'senescent')
-CHECKPOINT_DIR = os.path.join(root_dir, 'checkpoints', 'cut')
-OUTPUT_BASE = os.path.join(root_dir, 'results', 'generated', 'cut_sweep')
-os.makedirs(OUTPUT_BASE, exist_ok=True)
 
-# Transforms
-transform_gen = transforms.Compose([
-    transforms.ToTensor(),
-    transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-])
+def list_images(folder: str):
+    return sorted([f for f in os.listdir(folder) if f.lower().endswith(IMG_EXTS)])
 
-cls_transform = transforms.Compose([
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-])
+
+def eval_resnet_folder(folder: str, files: list, classifier: Classifier, cls_transform, target_label: int, device: str):
+    correct = 0
+    confs = []
+    with torch.no_grad():
+        for img_name in files:
+            img = cls_transform(Image.open(os.path.join(folder, img_name)).convert("RGB")).unsqueeze(0).to(device)
+            probs = torch.softmax(classifier(img), dim=1)
+            pred = probs.argmax(dim=1).item()
+            confs.append(probs[0, target_label].item() * 100.0)
+            if pred == target_label:
+                correct += 1
+    total = len(files)
+    acc = (correct / total) * 100.0 if total else 0.0
+    mean_conf = float(np.mean(confs)) if confs else 0.0
+    return acc, mean_conf
+
+
+def eval_passage_folder(folder: str, files: list, clock_model, clock_meta: dict, device: str):
+    if not files:
+        return 0.0
+    imgs = torch.stack([TF.to_tensor(Image.open(os.path.join(folder, fn)).convert("RGB")) for fn in files])
+    preds = predict_passages(clock_model, imgs, device=device, bs=48, meta=clock_meta)
+    return float(np.mean(preds))
+
+
+def select_best_epoch(results: list):
+    qualified = [r for r in results if r["overall_acc"] >= 75.0 and min(r["aging_acc"], r["reju_acc"]) >= 60.0]
+    if qualified:
+        best_rec = min(qualified, key=lambda r: r["mean_fid"])
+        rule = "min(mean_fid) among epochs with overall_acc >= 75.0 and min(aging_acc, reju_acc) >= 60.0"
+    else:
+        best_rec = max(results, key=lambda r: r["overall_acc"] - 0.25 * r["mean_fid"])
+        rule = "fallback max(overall_acc - 0.25 * mean_fid)"
+    return best_rec, rule
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="CUT GAN epoch sweep evaluation on processed_v5")
+    p.add_argument("--split", choices=["val", "test"], default="val", help="Split to evaluate (default: val)")
+    p.add_argument(
+        "--output_dir",
+        default=os.path.join(root_dir, "results", "generated", "cut_sweep"),
+        help="Output directory for generated images and sweep metrics",
+    )
+    p.add_argument("--epochs", type=int, nargs="+", default=None, help="Optional subset of epochs to evaluate")
+    p.add_argument("--force", action="store_true", help="Regenerate existing images instead of resuming")
+    return p.parse_args()
 
 
 def main():
-    # Identify standard 10-step checkpoints (10 to 200)
-    all_ckpts = [
-        int(f.replace('cut_epoch_', '').replace('.pth', ''))
-        for f in os.listdir(CHECKPOINT_DIR)
-        if f.startswith('cut_epoch_') and f.endswith('.pth') and not '_' in f.replace('cut_epoch_', '').replace('.pth', '')
-    ]
-    epochs = sorted([e for e in all_ckpts if e % 10 == 0])
+    args = parse_args()
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    eval_young_dir = os.path.join(root_dir, "data", "processed_v5", args.split, "young")
+    eval_senes_dir = os.path.join(root_dir, "data", "processed_v5", args.split, "senescent")
+    ckpt_dir = os.path.join(root_dir, "checkpoints", "cut")
+    output_base = args.output_dir if os.path.isabs(args.output_dir) else os.path.join(root_dir, args.output_dir)
+    os.makedirs(output_base, exist_ok=True)
+
+    discovered = []
+    for f in os.listdir(ckpt_dir):
+        if f.startswith("cut_epoch_") and f.endswith(".pth"):
+            stem = f[len("cut_epoch_"):-4]
+            if stem.isdigit():
+                ep = int(stem)
+                if ep % 10 == 0:
+                    discovered.append(ep)
+    discovered = sorted(discovered)
+
+    if args.epochs is not None:
+        epoch_set = set(args.epochs)
+        epochs = [e for e in discovered if e in epoch_set]
+    else:
+        epochs = discovered
+
+    if not epochs:
+        raise FileNotFoundError(f"No matching cut_epoch_*.pth checkpoints found in {ckpt_dir}")
+
+    print(f"Split: {args.split} | Output: {output_base}")
+    print(f"Found CUT checkpoints for epochs: {epochs}")
     print("=" * 80)
-    print("           CUT GAN EPOCH SWEEP BENCHMARK (EPOCHS 10 TO 200)            ")
-    print("=" * 80)
-    print(f"Discovered {len(epochs)} checkpoints: {epochs}")
-    print(f"Test cohort: Aging = {len(os.listdir(TEST_YOUNG))} cells, Rejuvenation = {len(os.listdir(TEST_SENES))} cells")
 
-    # Load Classifier v2_5 once
-    classifier = Classifier(output_size=2).to(DEVICE)
-    cls_path = os.path.join(root_dir, 'checkpoints', 'classifier', 'classifier_v2_5_resnet.pth')
-    classifier.load_state_dict(torch.load(cls_path, map_location=DEVICE))
-    classifier.eval()
-    print("[OK] Loaded ResNet-18 Classifier.")
+    transform_gen = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+    ])
+    cls_transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
 
-    young_files = sorted([f for f in os.listdir(TEST_YOUNG) if f.lower().endswith(('.jpg', '.png'))])
-    senes_files = sorted([f for f in os.listdir(TEST_SENES) if f.lower().endswith(('.jpg', '.png'))])
+    young_files = list_images(eval_young_dir)
+    senes_files = list_images(eval_senes_dir)
+    young_paths = [os.path.join(eval_young_dir, f) for f in young_files]
+    senes_paths = [os.path.join(eval_senes_dir, f) for f in senes_files]
+    print(f"Cohort ({args.split}): Young={len(young_files)}, Senescent={len(senes_files)}")
+
+    classifier = Classifier(output_size=2)
+    classifier.load_state_dict(
+        torch.load(os.path.join(root_dir, "checkpoints", "classifier", "classifier_v2_5_resnet.pth"), map_location=device)
+    )
+    classifier.to(device).eval()
+
+    clock_model, clock_meta = load_passage_clock(get_default_v3_5_ckpt(root_dir), device=device)
+
+    real_young_mean_p = eval_passage_folder(eval_young_dir, young_files, clock_model, clock_meta, device)
+    real_senes_mean_p = eval_passage_folder(eval_senes_dir, senes_files, clock_model, clock_meta, device)
+    print(f"Real input mean passages ({args.split}): Young={real_young_mean_p:.2f}P | Senescent={real_senes_mean_p:.2f}P")
+
+    block_idx = fid_score.InceptionV3.BLOCK_INDEX_BY_DIM[2048]
+    inc_model = fid_score.InceptionV3([block_idx]).to(device).eval()
+    mu_young, sig_young = fid_score.calculate_activation_statistics(
+        young_paths, inc_model, batch_size=32, dims=2048, device=device, num_workers=0
+    )
+    mu_senes, sig_senes = fid_score.calculate_activation_statistics(
+        senes_paths, inc_model, batch_size=32, dims=2048, device=device, num_workers=0
+    )
 
     results = []
-
     for epoch in epochs:
-        print(f"\n{'='*70}")
-        print(f"Evaluating CUT GAN Epoch {epoch}")
-        print(f"{'='*70}")
-
-        ckpt_path = os.path.join(CHECKPOINT_DIR, f'cut_epoch_{epoch}.pth')
-        out_dir = os.path.join(OUTPUT_BASE, f'epoch_{epoch}')
-        aging_dir = os.path.join(out_dir, 'aging')
-        reju_dir = os.path.join(out_dir, 'rejuvenation')
+        ckpt_path = os.path.join(ckpt_dir, f"cut_epoch_{epoch}.pth")
+        out_dir = os.path.join(output_base, f"epoch_{epoch}")
+        aging_dir = os.path.join(out_dir, "aging")
+        reju_dir = os.path.join(out_dir, "rejuvenation")
         os.makedirs(aging_dir, exist_ok=True)
         os.makedirs(reju_dir, exist_ok=True)
 
-        # 1. Load Generator Checkpoint
-        aging_G = CUTGenerator(num_residual_blocks=9)
-        reju_G = CUTGenerator(num_residual_blocks=9)
+        pending_a = [f for f in young_files if args.force or not os.path.exists(os.path.join(aging_dir, f))]
+        pending_r = [f for f in senes_files if args.force or not os.path.exists(os.path.join(reju_dir, f))]
 
-        ckpt = torch.load(ckpt_path, map_location=DEVICE)
-        aging_G.load_state_dict(ckpt['aging_G'])
-        reju_G.load_state_dict(ckpt['reju_G'])
+        if pending_a or pending_r:
+            aging_G = CUTGenerator(num_residual_blocks=9)
+            reju_G = CUTGenerator(num_residual_blocks=9)
+            ckpt = torch.load(ckpt_path, map_location=device)
+            aging_G.load_state_dict(ckpt["aging_G"])
+            reju_G.load_state_dict(ckpt["reju_G"])
+            aging_G.to(device, memory_format=torch.channels_last).eval()
+            reju_G.to(device, memory_format=torch.channels_last).eval()
 
-        aging_G.to(DEVICE, memory_format=torch.channels_last).eval()
-        reju_G.to(DEVICE, memory_format=torch.channels_last).eval()
-
-        # 2. Generate Aging (Young -> Senescent)
-        for img_name in tqdm(young_files, desc=f"Ep{epoch} aging", leave=False):
-            out_p = os.path.join(aging_dir, img_name)
-            if not os.path.exists(out_p):
-                img = transform_gen(Image.open(os.path.join(TEST_YOUNG, img_name)).convert('RGB'))
-                img = img.unsqueeze(0).to(DEVICE, memory_format=torch.channels_last)
+            for img_name in tqdm(pending_a, desc=f"Ep{epoch} aging", leave=False):
+                img = transform_gen(Image.open(os.path.join(eval_young_dir, img_name)).convert("RGB"))
+                img = img.unsqueeze(0).to(device, memory_format=torch.channels_last)
                 with torch.no_grad():
-                    with torch.amp.autocast('cuda'):
+                    with torch.amp.autocast("cuda"):
                         fake = aging_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                transforms.ToPILImage()(fake).save(os.path.join(aging_dir, img_name))
 
-        # 3. Generate Rejuvenation (Senescent -> Young)
-        for img_name in tqdm(senes_files, desc=f"Ep{epoch} reju", leave=False):
-            out_p = os.path.join(reju_dir, img_name)
-            if not os.path.exists(out_p):
-                img = transform_gen(Image.open(os.path.join(TEST_SENES, img_name)).convert('RGB'))
-                img = img.unsqueeze(0).to(DEVICE, memory_format=torch.channels_last)
+            for img_name in tqdm(pending_r, desc=f"Ep{epoch} reju", leave=False):
+                img = transform_gen(Image.open(os.path.join(eval_senes_dir, img_name)).convert("RGB"))
+                img = img.unsqueeze(0).to(device, memory_format=torch.channels_last)
                 with torch.no_grad():
-                    with torch.amp.autocast('cuda'):
+                    with torch.amp.autocast("cuda"):
                         fake = reju_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                transforms.ToPILImage()(fake).save(os.path.join(reju_dir, img_name))
 
-        del aging_G, reju_G, ckpt
-        torch.cuda.empty_cache()
-        gc.collect()
+            del aging_G, reju_G, ckpt
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
 
-        # 4. Evaluate Classifier v2 on Aging (target = 0 senescent)
-        correct_a = 0
-        confs_a = []
-        for img_name in young_files:
-            img = cls_transform(Image.open(os.path.join(aging_dir, img_name)).convert('RGB')).unsqueeze(0).to(DEVICE)
-            with torch.no_grad():
-                probs = torch.softmax(classifier(img), dim=1)
-                pred = probs.argmax(dim=1).item()
-                conf = probs[0, 0].item()
-                confs_a.append(conf)
-                if pred == 0:
-                    correct_a += 1
-        acc_a = (correct_a / len(young_files)) * 100.0
-        conf_a = (sum(confs_a) / len(confs_a)) * 100.0
+        acc_a, conf_a = eval_resnet_folder(aging_dir, young_files, classifier, cls_transform, 0, device)
+        acc_r, conf_r = eval_resnet_folder(reju_dir, senes_files, classifier, cls_transform, 1, device)
+        total_n = len(young_files) + len(senes_files)
+        overall_acc = (acc_a * len(young_files) + acc_r * len(senes_files)) / total_n
+        overall_conf = (conf_a * len(young_files) + conf_r * len(senes_files)) / total_n
 
-        # 5. Evaluate Classifier v2 on Rejuvenation (target = 1 young)
-        correct_r = 0
-        confs_r = []
-        for img_name in senes_files:
-            img = cls_transform(Image.open(os.path.join(reju_dir, img_name)).convert('RGB')).unsqueeze(0).to(DEVICE)
-            with torch.no_grad():
-                probs = torch.softmax(classifier(img), dim=1)
-                pred = probs.argmax(dim=1).item()
-                conf = probs[0, 1].item()
-                confs_r.append(conf)
-                if pred == 1:
-                    correct_r += 1
-        acc_r = (correct_r / len(senes_files)) * 100.0
-        conf_r = (sum(confs_r) / len(confs_r)) * 100.0
+        aging_mean_p = eval_passage_folder(aging_dir, young_files, clock_model, clock_meta, device)
+        reju_mean_p = eval_passage_folder(reju_dir, senes_files, clock_model, clock_meta, device)
+        aging_delta_p = float(aging_mean_p - real_young_mean_p)
+        reju_delta_p = float(reju_mean_p - real_senes_mean_p)
 
-        total_cells = len(young_files) + len(senes_files)
-        total_correct = correct_a + correct_r
-        overall_acc = (total_correct / total_cells) * 100.0
-        overall_conf = ((sum(confs_a) + sum(confs_r)) / total_cells) * 100.0
-
-        # 6. Evaluate FID
-        fid_a = fid_score.calculate_fid_given_paths(
-            [TEST_SENES, aging_dir], batch_size=32, device=DEVICE, dims=2048, num_workers=0
+        aging_gen_paths = [os.path.join(aging_dir, f) for f in young_files]
+        reju_gen_paths = [os.path.join(reju_dir, f) for f in senes_files]
+        mu_ga, sig_ga = fid_score.calculate_activation_statistics(
+            aging_gen_paths, inc_model, batch_size=32, dims=2048, device=device, num_workers=0
         )
-        fid_r = fid_score.calculate_fid_given_paths(
-            [TEST_YOUNG, reju_dir], batch_size=32, device=DEVICE, dims=2048, num_workers=0
+        mu_gr, sig_gr = fid_score.calculate_activation_statistics(
+            reju_gen_paths, inc_model, batch_size=32, dims=2048, device=device, num_workers=0
         )
+        fid_a = float(fid_score.calculate_frechet_distance(mu_ga, sig_ga, mu_senes, sig_senes))
+        fid_r = float(fid_score.calculate_frechet_distance(mu_gr, sig_gr, mu_young, sig_young))
+        mean_fid = 0.5 * (fid_a + fid_r)
 
         rec = {
-            'epoch': epoch,
-            'aging_acc': acc_a,
-            'aging_conf': conf_a,
-            'aging_fid': fid_a,
-            'reju_acc': acc_r,
-            'reju_conf': conf_r,
-            'reju_fid': fid_r,
-            'overall_acc': overall_acc,
-            'overall_conf': overall_conf
+            "epoch": epoch,
+            "aging_acc": float(acc_a),
+            "aging_conf": float(conf_a),
+            "aging_fid": fid_a,
+            "aging_mean_passage": aging_mean_p,
+            "aging_delta_p": aging_delta_p,
+            "reju_acc": float(acc_r),
+            "reju_conf": float(conf_r),
+            "reju_fid": fid_r,
+            "reju_mean_passage": reju_mean_p,
+            "reju_delta_p": reju_delta_p,
+            "overall_acc": float(overall_acc),
+            "overall_conf": float(overall_conf),
+            "mean_fid": mean_fid,
         }
         results.append(rec)
+        print(
+            f"Epoch {epoch:>3d} | Aging: ACC={acc_a:5.2f}% FID={fid_a:5.2f} dP={aging_delta_p:+5.2f} | "
+            f"Reju: ACC={acc_r:5.2f}% FID={fid_r:5.2f} dP={reju_delta_p:+5.2f} | Overall ACC={overall_acc:5.2f}%"
+        )
 
-        print(f"Epoch {epoch:>3d} | Aging: ACC={acc_a:5.2f}% FID={fid_a:5.2f} | Reju: ACC={acc_r:5.2f}% FID={fid_r:5.2f} | Overall ACC={overall_acc:5.2f}%")
+    best_rec, selection_rule = select_best_epoch(results)
+    best_epoch = best_rec["epoch"]
 
-    # Save summary files
-    json_path = os.path.join(OUTPUT_BASE, 'cut_sweep_metrics.json')
-    with open(json_path, 'w', encoding='utf-8') as f:
-        json.dump(results, f, indent=2)
-    print(f"\n[OK] Saved results JSON to {json_path}")
+    payload = {
+        "split": args.split,
+        "best_epoch": best_epoch,
+        "selection_rule": selection_rule,
+        "real_input_passages": {
+            "young_mean_p": real_young_mean_p,
+            "senescent_mean_p": real_senes_mean_p,
+        },
+        "best_record": best_rec,
+        "results": results,
+    }
+    json_path = os.path.join(output_base, "cut_sweep_metrics.json")
+    csv_path = os.path.join(output_base, "cut_sweep_metrics.csv")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    pd.DataFrame(results).to_csv(csv_path, index=False)
 
-    df = pd.DataFrame(results)
-    csv_path = os.path.join(OUTPUT_BASE, 'cut_sweep_metrics.csv')
-    df.to_csv(csv_path, index=False)
-    print(f"[OK] Saved results CSV to {csv_path}")
-
-    # Summary table
-    print(f"\n{'='*90}")
-    print(f"{'Epoch':>5} | {'Aging ACC':>9} {'Aging FID':>9} | {'Reju ACC':>9} {'Reju FID':>9} | {'Overall ACC':>11}")
-    print(f"{'-'*90}")
+    print(f"\n{'=' * 95}")
+    print(f"{'Ep':>4} | {'Age ACC':>8} {'Age FID':>8} {'Age dP':>8} | {'Rej ACC':>8} {'Rej FID':>8} {'Rej dP':>8} | {'All ACC':>8} {'Mean FID':>8}")
+    print("-" * 95)
     for r in results:
-        print(f"{r['epoch']:>5} | {r['aging_acc']:>8.2f}% {r['aging_fid']:>9.2f} | {r['reju_acc']:>8.2f}% {r['reju_fid']:>9.2f} | {r['overall_acc']:>10.2f}%")
-    print(f"{'='*90}")
+        mark = " *" if r["epoch"] == best_epoch else ""
+        print(
+            f"{r['epoch']:>4} | {r['aging_acc']:>7.2f}% {r['aging_fid']:>8.2f} {r['aging_delta_p']:>+8.2f} | "
+            f"{r['reju_acc']:>7.2f}% {r['reju_fid']:>8.2f} {r['reju_delta_p']:>+8.2f} | "
+            f"{r['overall_acc']:>7.2f}% {r['mean_fid']:>8.2f}{mark}"
+        )
+    print(f"\n[BEST EPOCH] Epoch {best_epoch} ({selection_rule})")
+    print(f"[OK] Saved JSON -> {json_path}")
+    print(f"[OK] Saved CSV  -> {csv_path}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

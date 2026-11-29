@@ -20,6 +20,8 @@ root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+from src.utils import resolve_mrcnn_weights
+
 VALID_EXTS = (".jpg", ".jpeg", ".png")
 
 
@@ -196,6 +198,7 @@ def extract_remaining(model, img_dir: str, save_path: str, masks_dict: dict, to_
 def main():
     parser = argparse.ArgumentParser(description="Mask R-CNN Train & Val Mask Extractor for processed_v5")
     parser.add_argument("--category", choices=["senescent", "young", "both"], default="both")
+    parser.add_argument("--weights", default=None, help="Optional path to Mask R-CNN weights (.h5)")
     args = parser.parse_args()
 
     categories = ["senescent", "young"] if args.category == "both" else [args.category]
@@ -213,7 +216,7 @@ def main():
             jobs.append((img_dir, save_path, len(files), masks_dict, to_process))
 
     if any(job[4] for job in jobs):
-        weights_path = os.path.join(root_dir, "fatma hoca", "mask_rcnn_object_0800.h5")
+        weights_path = resolve_mrcnn_weights(root_dir, args.weights)
         model = load_mrcnn_model(weights_path)
         for img_dir, save_path, total_n, masks_dict, to_process in jobs:
             extract_remaining(model, img_dir, save_path, masks_dict, to_process, total_n)

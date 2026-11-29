@@ -20,11 +20,11 @@ Progressive Parameter Scaling (--progressive, default True):
       * Aging:        Strength = 0.75, CFG = 4.0
 
 Metrics computed per step:
-  1. ConvNeXt-Tiny classifier v3: Mean / Median predicted passage & Delta P.
-  2. ResNet-18 classifier (native 512x512): Target accuracy (%) & confidence (%).
+  1. PassageClock v3.5 (ConvNeXt-Small IN22k): Mean / Median predicted passage & Delta P.
+  2. ResNet-18 v2.5 classifier (native 512x512): Target accuracy (%) & confidence (%).
   3. Dual Official FID scores (pytorch-fid):
-     - FID (Target Convergence): vs target reference class (test/young or test/senescent).
-     - FID_Realism (All-MSC Realism): vs full real MSC test cohort (N=645), measuring
+     - FID (Target Convergence): vs target reference class (young or senescent in split).
+     - FID_Realism (All-MSC Realism): vs full real MSC split cohort, measuring
        pure image fidelity independent of intermediate passage shift.
   4. Mean brightness monitoring (verifying absence of contrast/whitening shift).
 """
@@ -44,10 +44,8 @@ if hasattr(sys.stdout, 'reconfigure'):
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from torchvision import models, transforms
 from torchvision.transforms import functional as TF
 from torchvision.utils import save_image
 from pytorch_fid import fid_score
@@ -64,8 +62,8 @@ from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages as clock_predict_passages
 
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-IMNET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(dev)
-IMNET_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(dev)
+IMNET_MEAN_VAL = (0.485, 0.456, 0.406)
+IMNET_STD_VAL = (0.229, 0.224, 0.225)
 CLOCK_META = {}
 
 
@@ -110,11 +108,13 @@ def predict_passages(cls_convnext, imgs_01, bs=48):
 @torch.no_grad()
 def predict_resnet18(cls_resnet, imgs_01, bs=32):
     """Evaluates binary ResNet-18 at native 512x512 resolution. Class 0: Senescent, Class 1: Young."""
+    mean_t = torch.tensor(IMNET_MEAN_VAL, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
+    std_t = torch.tensor(IMNET_STD_VAL, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
     preds_bin = []
     probs_young = []
     for i in range(0, len(imgs_01), bs):
         batch = imgs_01[i:i + bs].to(dev)
-        g = (batch - IMNET_MEAN) / IMNET_STD
+        g = (batch - mean_t) / std_t
         logits = cls_resnet(g)
         probs = F.softmax(logits, dim=1)
         pred_class = torch.argmax(probs, dim=1).cpu().numpy()
@@ -131,16 +131,18 @@ def run_trajectory(direction, args):
     is_rejuv = (direction.lower() == 'rejuvenation')
     dir_name = 'rejuvenation_trajectory' if is_rejuv else 'aging_trajectory'
     if getattr(args, 'out_dir', None):
-        out_base = os.path.join(args.out_dir, dir_name)
+        out_root = args.out_dir if os.path.isabs(args.out_dir) else os.path.join(root_dir, args.out_dir)
+        out_base = os.path.join(out_root, dir_name)
     else:
-        out_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'epoch_120_progressive', dir_name)
+        out_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'epoch_150_progressive', dir_name)
     os.makedirs(out_base, exist_ok=True)
 
     step_sign = -1.0 if is_rejuv else +1.0
     clamp_val = args.min_passage if is_rejuv else args.max_passage
 
-    y_test_dir = os.path.join(root_dir, 'data', 'processed_v5', 'test', 'young')
-    s_test_dir = os.path.join(root_dir, 'data', 'processed_v5', 'test', 'senescent')
+    split = getattr(args, 'split', 'test')
+    y_test_dir = os.path.join(root_dir, 'data', 'processed_v5', split, 'young')
+    s_test_dir = os.path.join(root_dir, 'data', 'processed_v5', split, 'senescent')
 
     in_dir = s_test_dir if is_rejuv else y_test_dir
     ref_dir = y_test_dir if is_rejuv else s_test_dir
@@ -211,11 +213,15 @@ def run_trajectory(direction, args):
 
     if args.calibrate_input:
         # Calibrate strictly via monotonic interpolation from the 'train' split empirical quantiles (no test leakage)
-        val_raw_dir = os.path.join(root_dir, 'data', 'raw', 'val')
-        val_raw_prefixes = sorted([
-            os.path.splitext(f)[0] for f in os.listdir(val_raw_dir)
-            if f.lower().endswith(('.jpg', '.jpeg', '.png', '.tif', '.tiff'))
-        ]) if os.path.exists(val_raw_dir) else []
+        has_explicit_val = os.path.isdir(os.path.join(root_dir, 'data', 'processed_v5', 'val'))
+        val_raw_prefixes = []
+        if not has_explicit_val:
+            val_raw_dir = os.path.join(root_dir, 'data', 'raw', 'val')
+            if os.path.exists(val_raw_dir):
+                val_raw_prefixes = sorted([
+                    os.path.splitext(f)[0] for f in os.listdir(val_raw_dir)
+                    if f.lower().endswith(('.jpg', '.jpeg', '.png', '.tif', '.tiff'))
+                ])
         cache_path = os.path.join(root_dir, 'data', 'processed_v5', 'train_continuous_ages_neutral_masked.pt')
         age_cache = torch.load(cache_path, map_location='cpu') if os.path.exists(cache_path) else {}
         cls_name = 'senescent' if is_rejuv else 'young'
@@ -223,7 +229,9 @@ def run_trajectory(direction, args):
         tr_cdir = os.path.join(root_dir, 'data', 'processed_v5', 'train', cls_name)
         tr_vals = []
         for fn in sorted(os.listdir(tr_cdir)):
-            if fn.lower().endswith(('.png', '.jpg', '.jpeg')) and not any(fn.startswith(v + '_') for v in val_raw_prefixes):
+            if fn.lower().endswith(('.png', '.jpg', '.jpeg')) and (
+                has_explicit_val or not any(fn.startswith(v + '_') for v in val_raw_prefixes)
+            ):
                 abs_p = os.path.join(tr_cdir, fn)
                 rel_p = os.path.relpath(abs_p, root_dir)
                 norm_p = rel_p.replace('\\', '/')
@@ -318,6 +326,9 @@ def run_trajectory(direction, args):
                 for p in b_paths
             )
             if batch_already_done:
+                with torch.no_grad():
+                    _ = torch.randn((current_bs, 4, 64, 64), device=dev)
+                    _ = torch.randn((current_bs, 4, 64, 64), device=dev)
                 if len(montage_exemplars) < 10:
                     for k in range(min(current_bs, 10 - len(montage_exemplars))):
                         fname = os.path.basename(b_paths[k])
@@ -596,10 +607,12 @@ def main():
                    help='Trajectory direction to evaluate')
     p.add_argument('--ckpt', default='best_model_v16_stage2_msc.pt',
                    help='Checkpoint filename in checkpoints/ldm or absolute path')
+    p.add_argument('--split', choices=['test', 'val'], default='test',
+                   help='Dataset split under data/processed_v5 (default: test)')
     p.add_argument('--out_dir', default=None,
-                   help='Custom root directory for outputs (defaults to results/v16_stage2_evaluation/epoch_120_progressive)')
+                   help='Custom root directory for outputs (defaults to results/v16_stage2_evaluation/epoch_150_progressive)')
     p.add_argument('--all', action='store_true', default=False,
-                   help='Process full test cohort in data/processed_v5/test')
+                   help='Process full cohort in data/processed_v5/<split>')
     p.add_argument('--n_samples', type=int, default=None,
                    help='Subset number of crops if specified')
     p.add_argument('--batch_size', type=int, default=8, help='Diffusion batch size')
@@ -623,7 +636,7 @@ def main():
                    help='Disable baseline passage calibration (use raw ConvNeXt predictions directly)')
     p.set_defaults(calibrate_input=True)
     p.add_argument('--traj_mode', choices=['proportional', 'fixed_delta'], default='proportional',
-                   help='Proportional (20%..100% interpolation to endpoint) or fixed_delta per step')
+                   help='Proportional (20%%..100%% interpolation to endpoint) or fixed_delta per step')
     p.add_argument('--ddim_steps', type=int, default=100,
                    help='DDIM sampling steps (100 to match the v12/v14/v15 benchmark protocol)')
     p.add_argument('--match_v12_cohort', dest='match_v12_cohort', action='store_true',

@@ -136,7 +136,7 @@ def translate_cell(image, direction, strength, cfg_scale, num_steps):
             use_ema=True, guidance_scale=cfg_scale
         )
     
-    # translate() zaten [0,1] araliginda donduruyor
+    # translate() already returns images in [0, 1]
     output_img = output.squeeze().cpu()
     output_np = (output_img.clamp(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
     
@@ -182,7 +182,7 @@ def random_generate(cell_type, num_steps):
             use_ema=True, guidance_scale=3.0, num_steps=int(num_steps)
         )
     
-    # sample() zaten [0,1] araliginda donduruyor
+    # sample() already returns images in [0, 1]
     samples = samples.clamp(0, 1)
     grid = torch.zeros(3, 512*2, 512*2)
     for i in range(4):
@@ -271,5 +271,5 @@ with gr.Blocks(title="Cell Aging & Rejuvenation - AI Demo") as demo:
 
 
 if __name__ == "__main__":
-    print(r"\\nStarting demo server...", flush=True)
+    print("\nStarting demo server...", flush=True)
     demo.launch(server_name="127.0.0.1", server_port=7860, share=True)

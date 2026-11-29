@@ -136,8 +136,7 @@ if __name__ == "__main__":
         if 'val_loss' in checkpoint:
             best_val_loss = checkpoint['val_loss']
         else:
-            # En son epoch checkpoint'ten dönüldüğünde val_loss içinde olmayabilir.
-            # Best model'in üzerine yazmamak için best_model dosyasından val_loss'u okuyalım.
+            # Epoch checkpoints may omit val_loss; read it from best_model to protect against regressions
             if os.path.exists(best_model_path):
                 try:
                     best_ckpt = torch.load(best_model_path, map_location='cpu')
@@ -280,9 +279,9 @@ if __name__ == "__main__":
                     del young_img, senescent_img, translated_senes, translated_young
                     torch.cuda.empty_cache()
 
-                    print(f"  ✓ Translation örnekleri kaydedildi")
+                    print("  [OK] Translation samples saved.")
             except Exception as e:
-                print(f"  ⚠ Translation örneği oluşturulamadı: {e}")
+                print(f"  [WARN] Could not generate translation sample: {e}")
 
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
@@ -294,7 +293,7 @@ if __name__ == "__main__":
                     'val_loss': avg_val_loss,
                     'lr_scheduler_state_dict': lr_scheduler.state_dict(),
                 }, os.path.join(CHECKPOINT_DIR, f'best_model_{EXPERIMENT_NAME}.pt'))
-                print(f"  ✓ Best model saved (val_loss: {avg_val_loss:.4f})")
+                print(f"  [OK] Best model saved (val_loss: {avg_val_loss:.4f})")
         else:
             print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | LR: {cur_lr:.2e} ({ep_time:.1f}s)")
 
@@ -310,9 +309,9 @@ if __name__ == "__main__":
                 'optimizer_state_dict': optimizer.state_dict(),
                 'lr_scheduler_state_dict': lr_scheduler.state_dict(),
             }, ckpt_path)
-            print(f"  ✓ Checkpoint kaydedildi: epoch_{epoch+1}.pt")
+            print(f"  [OK] Saved checkpoint: epoch_{epoch+1}.pt")
             
-            # Delete older checkpoints to save space (but keep milestone epochs)
+            # Delete older non-milestone checkpoints to save disk space
             old_checkpoints = glob.glob(os.path.join(CHECKPOINT_DIR, f'checkpoint_{EXPERIMENT_NAME}_epoch_*.pt'))
             import re
             for old_ckpt in old_checkpoints:
@@ -322,11 +321,11 @@ if __name__ == "__main__":
                         if match:
                             old_epoch = int(match.group(1))
                             if old_epoch in CHECKPOINT_EPOCHS:
-                                continue # Don't delete milestone checkpoints (50, 100, 150...)
+                                continue  # Keep milestone checkpoints (50, 100, 150...)
                         
                         os.remove(old_ckpt)
-                        print(f"  ✓ Eski checkpoint silindi (Milestone olmadığı için): {os.path.basename(old_ckpt)}")
+                        print(f"  [CLEANUP] Removed non-milestone checkpoint: {os.path.basename(old_ckpt)}")
                     except Exception:
                         pass
 
-    print("Eğitim tamamlandı!")
+    print("Training complete!")

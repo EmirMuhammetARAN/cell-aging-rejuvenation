@@ -52,10 +52,10 @@ if __name__ == "__main__":
 
     BATCH_SIZE = 4  
     VAL_BATCH_SIZE = 1
-    NUM_EPOCHS = 50  # LPIPS fine-tune icin kisa epoch yeterli
+    NUM_EPOCHS = 50  # Short fine-tuning stage with latent structural regularization
     WARMUP_EPOCHS = 3
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
-    LR = 5e-5  # Dusuk LR, fine-tune icin
+    LR = 5e-5  # Reduced learning rate for fine-tuning
     GRADIENT_ACCUMULATION_STEPS = 4  
     USE_BFLOAT16 = True
     MAX_GRAD_NORM = 1.0
@@ -142,7 +142,7 @@ if __name__ == "__main__":
         model.unet.load_state_dict(checkpoint['unet_state_dict'], strict=True)
         if 'ema_unet_state_dict' in checkpoint:
             model.ema_unet.load_state_dict(checkpoint['ema_unet_state_dict'], strict=True)
-        # Optimizer ve scheduler sifirdan baslasin (yeni LR ile)
+        # Reinitialize optimizer and scheduler from scratch with the fine-tuning LR
         del checkpoint; gc.collect()
         print(f"Base v5 model loaded. Starting LPIPS fine-tune from epoch 0.")
     else:
@@ -233,7 +233,7 @@ if __name__ == "__main__":
             print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | LR: {cur_lr:.2e} ({ep_time:.1f}s)")
 
             model.unet.eval()
-            use_ema = True  # LPIPS fine-tune'da her zaman EMA kullan
+            use_ema = True  # Always evaluate with EMA weights during fine-tuning
             young_labels = torch.zeros(4, dtype=torch.long, device=DEVICE)
             senescent_labels = torch.ones(4, dtype=torch.long, device=DEVICE)
 
@@ -281,9 +281,9 @@ if __name__ == "__main__":
                     del young_img, senescent_img, translated_senes, translated_young
                     torch.cuda.empty_cache()
 
-                    print(f"  ✓ Translation örnekleri kaydedildi")
+                    print("  [OK] Translation samples saved.")
             except Exception as e:
-                print(f"  ⚠ Translation örneği oluşturulamadı: {e}")
+                print(f"  [WARN] Could not generate translation sample: {e}")
 
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
@@ -295,7 +295,7 @@ if __name__ == "__main__":
                     'val_loss': avg_val_loss,
                     'lr_scheduler_state_dict': lr_scheduler.state_dict(),
                 }, os.path.join(CHECKPOINT_DIR, f'best_model_{EXPERIMENT_NAME}.pt'))
-                print(f"  ✓ Best model saved (val_loss: {avg_val_loss:.4f})")
+                print(f"  [OK] Best model saved (val_loss: {avg_val_loss:.4f})")
         else:
             print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | LR: {cur_lr:.2e} ({ep_time:.1f}s)")
 
@@ -321,6 +321,6 @@ if __name__ == "__main__":
                 'optimizer_state_dict': optimizer.state_dict(),
                 'lr_scheduler_state_dict': lr_scheduler.state_dict(),
             }, ckpt_path)
-            print(f"  ✓ Milestone Checkpoint kaydedildi: epoch_{epoch+1}.pt")
+            print(f"  [OK] Milestone checkpoint saved: epoch_{epoch+1}.pt")
 
-    print("LPIPS Fine-tune tamamlandı!")
+    print("LPIPS fine-tuning complete!")

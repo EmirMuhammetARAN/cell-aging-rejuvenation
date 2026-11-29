@@ -1,5 +1,5 @@
 # ==============================================================================
-# Security & Secret Credentials (ZERO-LEAK POLICY)
+# Security & Credentials (Zero-Leak Policy)
 # ==============================================================================
 .env
 .env.*
@@ -62,7 +62,7 @@ htmlcov/
 .cache
 
 # ==============================================================================
-# IDE & System Files
+# IDE & OS Metadata
 # ==============================================================================
 .vscode/
 .idea/
@@ -72,19 +72,15 @@ htmlcov/
 Thumbs.db
 desktop.ini
 ehthumbs.db
-
-# Jupyter
 .ipynb_checkpoints/
 
 # ==============================================================================
-# Large Data & Binary Files (Prevent Git Bloat & 100MB Push Failures)
+# Large Datasets, Weights, Outputs & Local Archives (Excluded from Git)
 # ==============================================================================
-# Raw / Processed Data
 data/raw/
 data/processed/
 data/
 
-# Tensors, Weights, Model Checkpoints
 *.pt
 *.pth
 *.ckpt
@@ -97,7 +93,6 @@ checkpoints/
 outputs/
 results/
 
-# Arrays, Serialized Data & Dataframes
 *.npy
 *.npz
 *.pkl
@@ -105,7 +100,6 @@ results/
 *.parquet
 *.feather
 
-# Archives
 *.tar
 *.tar.gz
 *.tgz
@@ -113,30 +107,23 @@ results/
 *.7z
 *.rar
 
-# Raw Microscopy & Image Outputs
 *.tif
 *.tiff
 *.png
 *.jpg
 *.jpeg
 
-# Logs & Temporary Files
 *.log
 logs/
 *.tmp
 *.temp
 
-# Local scratch / test scraps
+# Local Scratch, Weights & Archived Legacy Drafts
 deneme/
 fatma hoca/
 a.txt
-Yeni Metin Belgesi.txt
-bioRxiv.md
 .antigravityrules
-Supplementary_Information.md
-
-# Local Legacy Archives (kept on disk, excluded from Git)
 archive/
 **/archive/
 scratch/
-colab_l4_training.ipynb
+colab_*.ipynb

@@ -50,6 +50,7 @@ if root_dir not in sys.path:
 
 from models.ldm.model_lpips import CellLDM
 from models.classifier.classifier import Classifier
+from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
 from src.inference.ldm.eval_v16_trajectory import run_trajectory
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -109,19 +110,22 @@ def load_v12_model():
     model = CellLDM(num_classes=2).to(DEVICE)
     ckpt = torch.load(V12_CKPT_PATH, map_location='cpu')
     epoch = ckpt.get('epoch', 'last')
-    for key in ['unet_state_dict', 'ema_unet_state_dict']:
-        if key in ckpt and 'class_embedding.weight' in ckpt[key]:
-            w = ckpt[key]['class_embedding.weight']
-            if w.shape[0] == 2:
-                pad = torch.zeros(1, w.shape[1], device=w.device)
-                ckpt[key]['class_embedding.weight'] = torch.cat([w, pad], dim=0)
-    model.unet.load_state_dict(ckpt['unet_state_dict'])
-    model.init_ema()
-    if 'ema_unet_state_dict' in ckpt:
-        model.ema_unet.load_state_dict(ckpt['ema_unet_state_dict'])
+    state_key = 'ema_unet_state_dict' if 'ema_unet_state_dict' in ckpt else 'unet_state_dict'
+    sd = ckpt[state_key]
+    if 'class_embedding.weight' in sd:
+        w = sd['class_embedding.weight']
+        if w.shape[0] == 2:
+            pad = torch.zeros(1, w.shape[1], device=w.device)
+            sd['class_embedding.weight'] = torch.cat([w, pad], dim=0)
+    model.unet.load_state_dict(sd)
+    # Keep only the active EMA UNet weights on GPU (translate() falls back to model.unet)
+    model.ema_unet = None
+    model.vae.enable_slicing()
     model.eval()
     del ckpt
     gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return model, epoch
 
 
@@ -129,6 +133,10 @@ def generate_v12_all_seeds(force_regen=False):
     print("\n" + "=" * 80)
     print(" PHASE 2A: LDM v12 5-SEED PAIRED REGENERATION (FP32, BS=8, 100 DDIM STEPS) ")
     print("=" * 80, flush=True)
+
+    if not os.path.exists(V12_CKPT_PATH):
+        print(f"[SKIP] LDM v12 checkpoint not found at {V12_CKPT_PATH}. Skipping Phase 2A.", flush=True)
+        return
 
     v12_sha256 = get_sha256(V12_CKPT_PATH)
     transform_gen = transforms.Compose([
@@ -165,11 +173,11 @@ def generate_v12_all_seeds(force_regen=False):
             except Exception:
                 pass
 
-        # Clean old directories to avoid stale images
-        if os.path.exists(aging_dir):
-            shutil.rmtree(aging_dir)
-        if os.path.exists(rejuv_dir):
-            shutil.rmtree(rejuv_dir)
+        if force_regen:
+            if os.path.exists(aging_dir):
+                shutil.rmtree(aging_dir)
+            if os.path.exists(rejuv_dir):
+                shutil.rmtree(rejuv_dir)
         os.makedirs(aging_dir, exist_ok=True)
         os.makedirs(rejuv_dir, exist_ok=True)
 
@@ -178,8 +186,16 @@ def generate_v12_all_seeds(force_regen=False):
 
         # 1. Aging (Young -> Senescent, target=1)
         set_seed(seed)
-        for i in range(0, len(young_files), BATCH_SIZE):
+        n_batches_a = (len(young_files) + BATCH_SIZE - 1) // BATCH_SIZE
+        t_dir_a = time.time()
+        done_batches_a = 0
+        for b_idx, i in enumerate(range(0, len(young_files), BATCH_SIZE)):
             b_files = young_files[i:i + BATCH_SIZE]
+            if not force_regen and all(os.path.exists(os.path.join(aging_dir, f)) for f in b_files):
+                with torch.no_grad():
+                    _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
+                    _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
+                continue
             b_tensor = torch.stack(young_tensors[i:i + BATCH_SIZE]).to(DEVICE)
             with torch.no_grad():
                 fakes = model.translate(
@@ -192,11 +208,28 @@ def generate_v12_all_seeds(force_regen=False):
                 )
             for f, fake in zip(b_files, fakes):
                 save_image(fake.float().cpu().clamp(0, 1), os.path.join(aging_dir, f))
+            del b_tensor, fakes
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            done_batches_a += 1
+            if b_idx == 0 or (b_idx + 1) % 5 == 0 or (b_idx + 1) == n_batches_a:
+                el = time.time() - t_dir_a
+                rate = el / max(1, done_batches_a)
+                eta = rate * (n_batches_a - (b_idx + 1))
+                print(f"  [Seed {seed} Aging Batch {b_idx + 1}/{n_batches_a}] {rate:.1f}s/batch | ETA: {eta:.0f}s", flush=True)
 
         # 2. Rejuvenation (Senescent -> Young, target=0)
         set_seed(seed)
-        for i in range(0, len(senes_files), BATCH_SIZE):
+        n_batches_r = (len(senes_files) + BATCH_SIZE - 1) // BATCH_SIZE
+        t_dir_r = time.time()
+        done_batches_r = 0
+        for b_idx, i in enumerate(range(0, len(senes_files), BATCH_SIZE)):
             b_files = senes_files[i:i + BATCH_SIZE]
+            if not force_regen and all(os.path.exists(os.path.join(rejuv_dir, f)) for f in b_files):
+                with torch.no_grad():
+                    _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
+                    _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
+                continue
             b_tensor = torch.stack(senes_tensors[i:i + BATCH_SIZE]).to(DEVICE)
             with torch.no_grad():
                 fakes = model.translate(
@@ -209,6 +242,15 @@ def generate_v12_all_seeds(force_regen=False):
                 )
             for f, fake in zip(b_files, fakes):
                 save_image(fake.float().cpu().clamp(0, 1), os.path.join(rejuv_dir, f))
+            del b_tensor, fakes
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            done_batches_r += 1
+            if b_idx == 0 or (b_idx + 1) % 5 == 0 or (b_idx + 1) == n_batches_r:
+                el = time.time() - t_dir_r
+                rate = el / max(1, done_batches_r)
+                eta = rate * (n_batches_r - (b_idx + 1))
+                print(f"  [Seed {seed} Rejuv Batch {b_idx + 1}/{n_batches_r}] {rate:.1f}s/batch | ETA: {eta:.0f}s", flush=True)
 
         manifest = {
             'model': 'LDM_v12_LPIPS',
@@ -239,6 +281,7 @@ def make_v16_args(seed, out_dir, progressive=True, fixed_passage_control=False):
     return argparse.Namespace(
         direction='both',
         ckpt=V16_CKPT_PATH,
+        split='test',
         out_dir=out_dir,
         all=True,
         n_samples=None,
@@ -286,10 +329,8 @@ def generate_v16_all_seeds():
                 print(f"[*] V16 Seed {seed} {d} already fully completed (summary CSV verified). Skipping.", flush=True)
                 continue
 
-            # If partial directory exists without complete summary, clean it up to ensure clean RNG determinism
             if os.path.exists(traj_dir):
-                print(f"[*] Cleaning incomplete trajectory directory for V16 Seed {seed} {d}...", flush=True)
-                shutil.rmtree(traj_dir)
+                print(f"[*] Resuming partial trajectory directory for V16 Seed {seed} {d}...", flush=True)
 
             run_trajectory(d, args)
 
@@ -299,12 +340,31 @@ def evaluate_5seed_master_table():
     print(" PHASE 2C: UNIFIED 5-SEED MASTER BENCHMARK (V12 vs V16 STAGE 2 CLEAN) ")
     print("=" * 80, flush=True)
 
-    # Load ResNet-18 classifier
+    has_v12 = all(
+        os.path.isdir(os.path.join(root_dir, 'results', 'generated', 'seed_sweep', f'seed_{s}', 'rejuv'))
+        and os.path.isdir(os.path.join(root_dir, 'results', 'generated', 'seed_sweep', f'seed_{s}', 'aging'))
+        for s in SEEDS
+    )
+    has_v16 = all(
+        os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{s}', 'rejuvenation_trajectory', 'gen_step5'))
+        and os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{s}', 'aging_trajectory', 'gen_step5'))
+        for s in SEEDS
+    )
+
+    if not has_v12 and not has_v16:
+        print("[SKIP] Neither V12 nor V16 5-seed directories are complete yet. Skipping metrics table.", flush=True)
+        return
+
+    print(f"[*] Detected 5-seed cohorts: LDM_v12={has_v12} | LDM_v16_Stage2={has_v16}", flush=True)
+
+    # Load ResNet-18 v2.5 & PassageClock v3.5 judges
     cls_resnet = Classifier(output_size=2).to(DEVICE)
     cls_resnet.load_state_dict(torch.load(CLASSIFIER_CKPT, map_location=DEVICE))
     cls_resnet.eval()
     imnet_mean = torch.tensor([0.485, 0.456, 0.406], device=DEVICE).view(1, 3, 1, 1)
     imnet_std = torch.tensor([0.229, 0.224, 0.225], device=DEVICE).view(1, 3, 1, 1)
+
+    clock_model, clock_meta = load_passage_clock(get_default_v3_5_ckpt(root_dir), device=DEVICE)
 
     @torch.no_grad()
     def eval_resnet_folder(folder, target_cls):
@@ -320,6 +380,16 @@ def evaluate_5seed_master_table():
             correct += (preds == target_cls).sum().item()
             confs.extend(probs[:, target_cls].cpu().numpy().tolist())
         return (correct / len(files)) * 100.0, float(np.mean(confs)) * 100.0
+
+    def eval_passage_folder(folder):
+        files = sorted([os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith(('.png', '.jpg', '.jpeg'))])
+        tensors = torch.stack([TF.to_tensor(Image.open(f).convert('RGB')) for f in files])
+        preds = predict_passages(clock_model, tensors, device=DEVICE, bs=48, meta=clock_meta)
+        return float(np.mean(preds))
+
+    real_y_mean_p = eval_passage_folder(TEST_YOUNG)
+    real_s_mean_p = eval_passage_folder(TEST_SENES)
+    print(f"[*] Real Test Baseline PassageClock v3.5: Young={real_y_mean_p:.2f}P | Senescent={real_s_mean_p:.2f}P", flush=True)
 
     # Load InceptionV3 once for exact Dual-Class FID
     block_idx = fid_score.InceptionV3.BLOCK_INDEX_BY_DIM[2048]
@@ -338,70 +408,93 @@ def evaluate_5seed_master_table():
         return fid_y, fid_s
 
     rows = []
+    evaluated_models = []
+    if has_v12:
+        evaluated_models.append('LDM_v12')
+    if has_v16:
+        evaluated_models.append('LDM_v16_Stage2_Ep150')
+
     for seed in SEEDS:
-        # 1. V12
-        v12_base = os.path.join(root_dir, 'results', 'generated', 'seed_sweep', f'seed_{seed}')
-        v12_rejuv_dir = os.path.join(v12_base, 'rejuv')
-        v12_aging_dir = os.path.join(v12_base, 'aging')
+        msg_parts = [f"  [Seed {seed}]"]
+        if has_v12:
+            v12_base = os.path.join(root_dir, 'results', 'generated', 'seed_sweep', f'seed_{seed}')
+            v12_rejuv_dir = os.path.join(v12_base, 'rejuv')
+            v12_aging_dir = os.path.join(v12_base, 'aging')
 
-        v12_r_fidy, v12_r_fids = eval_fids_folder(v12_rejuv_dir)
-        v12_r_acc, v12_r_conf = eval_resnet_folder(v12_rejuv_dir, target_cls=1)
+            v12_r_fidy, v12_r_fids = eval_fids_folder(v12_rejuv_dir)
+            v12_r_acc, v12_r_conf = eval_resnet_folder(v12_rejuv_dir, target_cls=1)
+            v12_r_p = eval_passage_folder(v12_rejuv_dir)
 
-        v12_a_fidy, v12_a_fids = eval_fids_folder(v12_aging_dir)
-        v12_a_acc, v12_a_conf = eval_resnet_folder(v12_aging_dir, target_cls=0)
+            v12_a_fidy, v12_a_fids = eval_fids_folder(v12_aging_dir)
+            v12_a_acc, v12_a_conf = eval_resnet_folder(v12_aging_dir, target_cls=0)
+            v12_a_p = eval_passage_folder(v12_aging_dir)
 
-        rows.append({
-            'Model': 'LDM_v12',
-            'Seed': seed,
-            'Rejuv_FID_vs_Young': round(v12_r_fidy, 2),
-            'Rejuv_FID_vs_Senes': round(v12_r_fids, 2),
-            'Rejuv_ResNet_Acc_pct': round(v12_r_acc, 2),
-            'Rejuv_ResNet_Conf_pct': round(v12_r_conf, 2),
-            'Aging_FID_vs_Senes': round(v12_a_fids, 2),
-            'Aging_FID_vs_Young': round(v12_a_fidy, 2),
-            'Aging_ResNet_Acc_pct': round(v12_a_acc, 2),
-            'Aging_ResNet_Conf_pct': round(v12_a_conf, 2),
-        })
+            rows.append({
+                'Model': 'LDM_v12',
+                'Seed': seed,
+                'Rejuv_FID_vs_Young': round(v12_r_fidy, 2),
+                'Rejuv_FID_vs_Senes': round(v12_r_fids, 2),
+                'Rejuv_ResNet_Acc_pct': round(v12_r_acc, 2),
+                'Rejuv_ResNet_Conf_pct': round(v12_r_conf, 2),
+                'Rejuv_Passage_Mean': round(v12_r_p, 2),
+                'Rejuv_Delta_P': round(v12_r_p - real_s_mean_p, 2),
+                'Aging_FID_vs_Senes': round(v12_a_fids, 2),
+                'Aging_FID_vs_Young': round(v12_a_fidy, 2),
+                'Aging_ResNet_Acc_pct': round(v12_a_acc, 2),
+                'Aging_ResNet_Conf_pct': round(v12_a_conf, 2),
+                'Aging_Passage_Mean': round(v12_a_p, 2),
+                'Aging_Delta_P': round(v12_a_p - real_y_mean_p, 2),
+            })
+            msg_parts.append(f"V12 Rejuv FID={v12_r_fidy:.2f} (Acc={v12_r_acc:.1f}%, dP={v12_r_p - real_s_mean_p:+.2f}) | V12 Aging FID={v12_a_fids:.2f} (Acc={v12_a_acc:.1f}%, dP={v12_a_p - real_y_mean_p:+.2f})")
 
-        # 2. V16 Step 5 (Final Endpoint)
-        v16_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{seed}')
-        v16_rejuv_s5 = os.path.join(v16_base, 'rejuvenation_trajectory', 'gen_step5')
-        v16_aging_s5 = os.path.join(v16_base, 'aging_trajectory', 'gen_step5')
+        if has_v16:
+            v16_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{seed}')
+            v16_rejuv_s5 = os.path.join(v16_base, 'rejuvenation_trajectory', 'gen_step5')
+            v16_aging_s5 = os.path.join(v16_base, 'aging_trajectory', 'gen_step5')
 
-        v16_r_fidy, v16_r_fids = eval_fids_folder(v16_rejuv_s5)
-        v16_r_acc, v16_r_conf = eval_resnet_folder(v16_rejuv_s5, target_cls=1)
+            v16_r_fidy, v16_r_fids = eval_fids_folder(v16_rejuv_s5)
+            v16_r_acc, v16_r_conf = eval_resnet_folder(v16_rejuv_s5, target_cls=1)
+            v16_r_p = eval_passage_folder(v16_rejuv_s5)
 
-        v16_a_fidy, v16_a_fids = eval_fids_folder(v16_aging_s5)
-        v16_a_acc, v16_a_conf = eval_resnet_folder(v16_aging_s5, target_cls=0)
+            v16_a_fidy, v16_a_fids = eval_fids_folder(v16_aging_s5)
+            v16_a_acc, v16_a_conf = eval_resnet_folder(v16_aging_s5, target_cls=0)
+            v16_a_p = eval_passage_folder(v16_aging_s5)
 
-        rows.append({
-            'Model': 'LDM_v16_Stage2_Ep150',
-            'Seed': seed,
-            'Rejuv_FID_vs_Young': round(v16_r_fidy, 2),
-            'Rejuv_FID_vs_Senes': round(v16_r_fids, 2),
-            'Rejuv_ResNet_Acc_pct': round(v16_r_acc, 2),
-            'Rejuv_ResNet_Conf_pct': round(v16_r_conf, 2),
-            'Aging_FID_vs_Senes': round(v16_a_fids, 2),
-            'Aging_FID_vs_Young': round(v16_a_fidy, 2),
-            'Aging_ResNet_Acc_pct': round(v16_a_acc, 2),
-            'Aging_ResNet_Conf_pct': round(v16_a_conf, 2),
-        })
-        print(f"  [Seed {seed}] V12 Rejuv FID={v12_r_fidy:.2f} (Acc={v12_r_acc:.1f}%) | V16 Rejuv FID={v16_r_fidy:.2f} (Acc={v16_r_acc:.1f}%) || V12 Aging FID={v12_a_fids:.2f} (Acc={v12_a_acc:.1f}%) | V16 Aging FID={v16_a_fids:.2f} (Acc={v16_a_acc:.1f}%)", flush=True)
+            rows.append({
+                'Model': 'LDM_v16_Stage2_Ep150',
+                'Seed': seed,
+                'Rejuv_FID_vs_Young': round(v16_r_fidy, 2),
+                'Rejuv_FID_vs_Senes': round(v16_r_fids, 2),
+                'Rejuv_ResNet_Acc_pct': round(v16_r_acc, 2),
+                'Rejuv_ResNet_Conf_pct': round(v16_r_conf, 2),
+                'Rejuv_Passage_Mean': round(v16_r_p, 2),
+                'Rejuv_Delta_P': round(v16_r_p - real_s_mean_p, 2),
+                'Aging_FID_vs_Senes': round(v16_a_fids, 2),
+                'Aging_FID_vs_Young': round(v16_a_fidy, 2),
+                'Aging_ResNet_Acc_pct': round(v16_a_acc, 2),
+                'Aging_ResNet_Conf_pct': round(v16_a_conf, 2),
+                'Aging_Passage_Mean': round(v16_a_p, 2),
+                'Aging_Delta_P': round(v16_a_p - real_y_mean_p, 2),
+            })
+            msg_parts.append(f"V16 Rejuv FID={v16_r_fidy:.2f} (Acc={v16_r_acc:.1f}%, dP={v16_r_p - real_s_mean_p:+.2f}) | V16 Aging FID={v16_a_fids:.2f} (Acc={v16_a_acc:.1f}%, dP={v16_a_p - real_y_mean_p:+.2f})")
+
+        print(" || ".join(msg_parts), flush=True)
 
     df = pd.DataFrame(rows)
     out_csv = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', '5seed_benchmark_v12_vs_v16_clean.csv')
+    os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     df.to_csv(out_csv, index=False)
 
     # Compute summary stats (Mean ± Std)
     summary_rows = []
     metric_cols = [c for c in df.columns if c not in ('Model', 'Seed')]
-    for model_name in ['LDM_v12', 'LDM_v16_Stage2_Ep150']:
+    for model_name in evaluated_models:
         sub = df[df['Model'] == model_name]
         s_row = {'Model': model_name}
         for mc in metric_cols:
             vals = sub[mc].values
             s_row[f'{mc}_Mean'] = round(float(np.mean(vals)), 2)
-            s_row[f'{mc}_Std'] = round(float(np.std(vals, ddof=1)), 2)
+            s_row[f'{mc}_Std'] = round(float(np.std(vals, ddof=1 if len(vals) > 1 else 0)), 2)
         summary_rows.append(s_row)
 
     df_sum = pd.DataFrame(summary_rows)
@@ -413,10 +506,20 @@ def evaluate_5seed_master_table():
     print("=" * 80)
     for s_row in summary_rows:
         print(f"\nModel: {s_row['Model']}")
-        print(f"  Rejuvenation -> FID_vs_Young: {s_row['Rejuv_FID_vs_Young_Mean']:.2f} ± {s_row['Rejuv_FID_vs_Young_Std']:.2f} | FID_vs_Senes: {s_row['Rejuv_FID_vs_Senes_Mean']:.2f} ± {s_row['Rejuv_FID_vs_Senes_Std']:.2f} | ResNet Acc: {s_row['Rejuv_ResNet_Acc_pct_Mean']:.2f}% ± {s_row['Rejuv_ResNet_Acc_pct_Std']:.2f}% | Conf: {s_row['Rejuv_ResNet_Conf_pct_Mean']:.2f}% ± {s_row['Rejuv_ResNet_Conf_pct_Std']:.2f}%")
-        print(f"  Aging        -> FID_vs_Senes: {s_row['Aging_FID_vs_Senes_Mean']:.2f} ± {s_row['Aging_FID_vs_Senes_Std']:.2f} | FID_vs_Young: {s_row['Aging_FID_vs_Young_Mean']:.2f} ± {s_row['Aging_FID_vs_Young_Std']:.2f} | ResNet Acc: {s_row['Aging_ResNet_Acc_pct_Mean']:.2f}% ± {s_row['Aging_ResNet_Acc_pct_Std']:.2f}% | Conf: {s_row['Aging_ResNet_Conf_pct_Mean']:.2f}% ± {s_row['Aging_ResNet_Conf_pct_Std']:.2f}%")
+        print(
+            f"  Rejuvenation -> FID_vs_Young: {s_row['Rejuv_FID_vs_Young_Mean']:.2f} ± {s_row['Rejuv_FID_vs_Young_Std']:.2f} | "
+            f"FID_vs_Senes: {s_row['Rejuv_FID_vs_Senes_Mean']:.2f} ± {s_row['Rejuv_FID_vs_Senes_Std']:.2f} | "
+            f"ResNet Acc: {s_row['Rejuv_ResNet_Acc_pct_Mean']:.2f}% ± {s_row['Rejuv_ResNet_Acc_pct_Std']:.2f}% | "
+            f"Delta P: {s_row['Rejuv_Delta_P_Mean']:+.2f} ± {s_row['Rejuv_Delta_P_Std']:.2f}"
+        )
+        print(
+            f"  Aging        -> FID_vs_Senes: {s_row['Aging_FID_vs_Senes_Mean']:.2f} ± {s_row['Aging_FID_vs_Senes_Std']:.2f} | "
+            f"FID_vs_Young: {s_row['Aging_FID_vs_Young_Mean']:.2f} ± {s_row['Aging_FID_vs_Young_Std']:.2f} | "
+            f"ResNet Acc: {s_row['Aging_ResNet_Acc_pct_Mean']:.2f}% ± {s_row['Aging_ResNet_Acc_pct_Std']:.2f}% | "
+            f"Delta P: {s_row['Aging_Delta_P_Mean']:+.2f} ± {s_row['Aging_Delta_P_Std']:.2f}"
+        )
 
-    del cls_resnet, inc_model
+    del cls_resnet, clock_model, inc_model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
@@ -438,7 +541,7 @@ def run_phase3_ablations():
             print(f"[*] Ablation Control 1 (Fixed Strength/CFG) {d} already completed. Skipping.", flush=True)
             continue
         if os.path.exists(traj_dir):
-            shutil.rmtree(traj_dir)
+            print(f"[*] Resuming partial Ablation Control 1 trajectory directory ({d})...", flush=True)
         run_trajectory(d, args_ctrl1)
 
     # Control 2: Fixed Target Passage (--fixed_passage_control), progressive Strength/CFG (0.35/2.0 -> endpoint)
@@ -452,23 +555,23 @@ def run_phase3_ablations():
             print(f"[*] Ablation Control 2 (Fixed Passage) {d} already completed. Skipping.", flush=True)
             continue
         if os.path.exists(traj_dir):
-            shutil.rmtree(traj_dir)
+            print(f"[*] Resuming partial Ablation Control 2 trajectory directory ({d})...", flush=True)
         run_trajectory(d, args_ctrl2)
 
 
 if __name__ == '__main__':
     prevent_windows_sleep()
     parser = argparse.ArgumentParser()
-    parser.add_argument('--phase', choices=['all', 'v12', 'v16', 'metrics', 'ablation'], default='all')
+    parser.add_argument('--phase', choices=['all', 'v12', 'v16', 'v16_full', 'metrics', 'ablation'], default='all')
     parser.add_argument('--force_v12', action='store_true', default=False)
     cli_args = parser.parse_args()
 
     if cli_args.phase in ('all', 'v12'):
         generate_v12_all_seeds(force_regen=cli_args.force_v12)
-    if cli_args.phase in ('all', 'v16'):
+    if cli_args.phase in ('all', 'v16', 'v16_full'):
         generate_v16_all_seeds()
-    if cli_args.phase in ('all', 'metrics'):
+    if cli_args.phase in ('all', 'v16_full', 'metrics'):
         evaluate_5seed_master_table()
-    if cli_args.phase in ('all', 'ablation'):
+    if cli_args.phase in ('all', 'v16_full', 'ablation'):
         run_phase3_ablations()
 

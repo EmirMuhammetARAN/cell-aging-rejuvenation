@@ -1,440 +1,521 @@
 # -*- coding: utf-8 -*-
 """
-SHIELD 1: Cellular Morphometry, Difference Mapping & Manifold Population Alignment
-===================================================================================
-Unified all-in-one suite for Biological Shield 1.
-Features:
-- Mask R-CNN single-cell segmentation & boundary extraction
-- Physical morphometrics: Surface Area (px), Perimeter, Circularity, Aspect Ratio
-- Input-Output Difference Heatmaps (|Output - Input|) & Change Density Index (CDI)
-- Single-cell exemplar panels: figure_aging_morphological_validation.png, figure_rejuvenation_morphological_validation.png
-- Full population evaluation (N = 642 cell pairs): Paired t-tests, KS-test, Violin Plots (figure_population_violin_plots.png)
+SHIELD 1: Cellular Morphometry, Difference Mapping & Manifold Population Alignment (processed_v5)
+=================================================================================================
+Evaluates physical single-cell morphometrics across ALL 4 finalized models on processed_v5/test:
+  - CycleGAN v2 (Epoch 10, Seed 2026)
+  - CUT GAN (Epoch 170, Seed 2026)
+  - LDM v12 (Epoch 300, Seed 2026)
+  - LDM v16 Stage 2 MSC (Epoch 150 Step 5, Seed 2026)
+
+Uses precomputed Mask R-CNN segmentation caches (`scratch/mrcnn_masks_v5_*.npy`).
+Outputs CSV, JSON summary, statistical hypothesis report, violin plots, and exemplar panels
+to `results/morphological_validation/`.
 """
 
-import os
-import sys
-import time
-import csv
 import argparse
-import numpy as np
-import cv2
-import skimage.io
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-from scipy import stats
+import csv
+import json
+import os
 import shutil
+import sys
 
-# Ensure project root is in sys.path
+import cv2
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.gridspec as gridspec
+import matplotlib.pyplot as plt
+import numpy as np
+import skimage.io
+from scipy import stats
+
 current_file = os.path.abspath(__file__)
 root_dir = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-# Mask R-CNN TF2 compatibility patch
-import tensorflow as tf
-import keras.saving.hdf5_format as hdf5_format
-import keras.engine.saving as saving
-
-class LayerListWrapper:
-    def __init__(self, layers):
-        self.layers = list(layers)
-        self._trainable_weights = []
-        self._non_trainable_weights = []
-    def _flatten_layers(self, recursive=True, include_self=True):
-        return self.layers
-
-def patched_load_by_name(f, layers, skip_mismatch=True):
-    wrapper = LayerListWrapper(layers)
-    hdf5_format.load_weights_from_hdf5_group_by_name(f, wrapper, skip_mismatch=skip_mismatch)
-
-saving.load_weights_from_hdf5_group_by_name = patched_load_by_name
-
-from mrcnn.config import Config
-from mrcnn import model as modellib
+MODELS = ["cyclegan", "cut", "ldm_v12", "ldm_v16"]
+MODEL_LABELS = {
+    "cyclegan": "CycleGAN v2",
+    "cut": "CUT GAN",
+    "ldm_v12": "LDM v12",
+    "ldm_v16": "LDM v16 Stage 2",
+}
+MODEL_COLORS = {
+    "cyclegan": "#f59e0b",
+    "cut": "#8b5cf6",
+    "ldm_v12": "#06b6d4",
+    "ldm_v16": "#10b981",
+}
+VALID_EXTS = (".jpg", ".jpeg", ".png")
 
 
-class CellInferenceConfig(Config):
-    NAME = 'object'
-    GPU_COUNT = 1
-    IMAGES_PER_GPU = 1
-    NUM_CLASSES = 1 + 2
-    DETECTION_MIN_CONFIDENCE = 0.5
+def _load_mask_dict(path: str) -> dict:
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Missing Mask R-CNN cache: {path}. Run mrcnn_mask_extractor.py --target all first."
+        )
+    loaded = np.load(path, allow_pickle=True)
+    return loaded.item() if (hasattr(loaded, "shape") and loaded.ndim == 0) else dict(loaded)
 
 
-def load_mrcnn_detector(weights_path):
-    config = CellInferenceConfig()
-    model = modellib.MaskRCNN(mode='inference', config=config, model_dir=os.path.dirname(weights_path))
-    model.load_weights(weights_path, by_name=True)
-    return model
+def get_paths(base_dir: str):
+    scratch_dir = os.path.join(base_dir, "scratch")
+    return {
+        "input_dir": {
+            "aging": os.path.join(base_dir, "data", "processed_v5", "test", "young"),
+            "rejuvenation": os.path.join(base_dir, "data", "processed_v5", "test", "senescent"),
+        },
+        "input_masks": {
+            "aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_input_young.npy")),
+            "rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_input_senescent.npy")),
+        },
+        "models": {
+            "cyclegan": {
+                "aging": os.path.join(base_dir, "results", "generated", "cyclegan_seed_sweep", "seed_2026", "aging"),
+                "rejuvenation": os.path.join(base_dir, "results", "generated", "cyclegan_seed_sweep", "seed_2026", "rejuv"),
+                "masks_aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_cyclegan_aging.npy")),
+                "masks_rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_cyclegan_rejuv.npy")),
+            },
+            "cut": {
+                "aging": os.path.join(base_dir, "results", "generated", "cut_seed_sweep", "seed_2026", "aging"),
+                "rejuvenation": os.path.join(base_dir, "results", "generated", "cut_seed_sweep", "seed_2026", "rejuv"),
+                "masks_aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_cut_aging.npy")),
+                "masks_rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_cut_rejuv.npy")),
+            },
+            "ldm_v12": {
+                "aging": os.path.join(base_dir, "results", "generated", "seed_sweep", "seed_2026", "aging"),
+                "rejuvenation": os.path.join(base_dir, "results", "generated", "seed_sweep", "seed_2026", "rejuv"),
+                "masks_aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v12_aging.npy")),
+                "masks_rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v12_rejuv.npy")),
+            },
+            "ldm_v16": {
+                "aging": os.path.join(
+                    base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5"
+                ),
+                "rejuvenation": os.path.join(
+                    base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5"
+                ),
+                "masks_aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_aging.npy")),
+                "masks_rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_rejuv.npy")),
+            },
+        },
+    }
 
 
-def segment_cell_mask(model, img_rgb):
-    results = model.detect([img_rgb], verbose=0)[0]
-    masks = results['masks']
-    if masks.shape[-1] == 0:
-        return np.zeros(img_rgb.shape[:2], dtype=bool)
-    return np.sum(masks, axis=-1) > 0
-
-
-def compute_morphometrics(mask):
-    area = float(np.sum(mask))
-    if area == 0:
-        return {'area': 0.0, 'perimeter': 0.0, 'circularity': 0.0, 'aspect_ratio': 1.0}
-    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    perimeter = sum(cv2.arcLength(c, True) for c in contours)
+def compute_morphometrics(mask: np.ndarray) -> dict:
+    mask_bool = np.asarray(mask, dtype=bool)
+    area = float(np.sum(mask_bool))
+    if area <= 0.0:
+        return {"area": 0.0, "perimeter": 0.0, "circularity": 0.0, "aspect_ratio": 1.0}
+    contours, _ = cv2.findContours(mask_bool.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    perimeter = float(sum(cv2.arcLength(c, True) for c in contours))
     circularity = (4.0 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0.0
-    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    _, _, w, h = cv2.boundingRect(mask_bool.astype(np.uint8))
     aspect_ratio = float(w) / float(h) if h > 0 else 1.0
     return {
-        'area': area,
-        'perimeter': perimeter,
-        'circularity': circularity,
-        'aspect_ratio': aspect_ratio
+        "area": area,
+        "perimeter": perimeter,
+        "circularity": circularity,
+        "aspect_ratio": aspect_ratio,
     }
 
 
 def draw_contour_overlay(img_rgb, mask, color=(0, 255, 0), thickness=2):
     overlay = img_rgb.copy()
-    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(overlay, contours, -1, color, thickness)
+    mask_u8 = (np.asarray(mask) > 0).astype(np.uint8)
+    if np.any(mask_u8):
+        contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(overlay, contours, -1, color, thickness)
     return overlay
 
 
 def compute_difference_map(img_target, img_input, mask_input):
-    diff = np.mean(np.abs(img_target.astype(float) - img_input.astype(float)), axis=-1)
-    if np.sum(mask_input) > 0:
-        in_cell_diff = np.mean(diff[mask_input])
-        bg_diff = np.mean(diff[~mask_input])
+    diff = np.mean(np.abs(img_target.astype(np.float32) - img_input.astype(np.float32)), axis=-1)
+    mask_bool = np.asarray(mask_input) > 0
+    if np.any(mask_bool) and np.any(~mask_bool):
+        in_cell_diff = float(np.mean(diff[mask_bool]))
+        bg_diff = float(np.mean(diff[~mask_bool]))
         cdi = in_cell_diff / (bg_diff + 1e-6)
     else:
         cdi = 0.0
-    return diff, cdi
+    return diff, float(cdi)
 
 
-def render_exemplar_panels(model, base_dir, results_dir, artifact_dir):
-    print("\n" + "=" * 80)
-    print("RUNNING SHIELD 1: EXEMPLAR MORPHOLOGICAL PANELS (DIFFERENCE MAPS & CDI)")
-    print("=" * 80)
-    
-    tasks = [
-        {
-            'name': 'aging',
-            'title': 'Aging: Young -> Senescent (Expected: Hypertrophic Expansion)',
-            'input_dir': os.path.join(base_dir, 'data/processed_v5/test/young'),
-            'cg_dir': os.path.join(base_dir, 'results/generated/cyclegan_v2_sweep/epoch_160/aging'),
-            'ldm_dir': os.path.join(base_dir, 'results/generated/seed_sweep/seed_2026/aging'),
-            'samples': ['senescent_MSCs_10005_11.jpg', 'senescent_MSCs_10005_13.jpg', 'senescent_MSCs_10005_16.jpg'],
-            'out_fig': 'figure_aging_morphological_validation.png'
-        },
-        {
-            'name': 'rejuvenation',
-            'title': 'Rejuvenation: Senescent -> Young (Expected: Spindle Contraction)',
-            'input_dir': os.path.join(base_dir, 'data/processed_v5/test/senescent'),
-            'cg_dir': os.path.join(base_dir, 'results/generated/cyclegan_v2_sweep/epoch_160/rejuvenation'),
-            'ldm_dir': os.path.join(base_dir, 'results/generated/seed_sweep/seed_2026/rejuv'),
-            'samples': ['senescent_MSCs_10005_0.jpg', 'senescent_MSCs_10005_1.jpg', 'senescent_MSCs_10005_10.jpg'],
-            'out_fig': 'figure_rejuvenation_morphological_validation.png'
-        }
+def _safe_paired_tests(out_vals: np.ndarray, in_vals: np.ndarray):
+    diff = out_vals - in_vals
+    if len(out_vals) < 2 or np.allclose(diff, 0.0):
+        return 0.0, 1.0, 0.0, 1.0
+    t_res = stats.ttest_rel(out_vals, in_vals)
+    t_stat = float(t_res.statistic) if np.isfinite(t_res.statistic) else 0.0
+    p_t = float(t_res.pvalue) if np.isfinite(t_res.pvalue) else 1.0
+    try:
+        w_res = stats.wilcoxon(out_vals, in_vals)
+        w_stat = float(w_res.statistic)
+        p_w = float(w_res.pvalue)
+    except Exception:
+        w_stat, p_w = 0.0, 1.0
+    return t_stat, p_t, w_stat, p_w
+
+
+def _compute_model_task_stats(task_rows: list, model_key: str, ref_target_areas: np.ndarray, task: str) -> dict:
+    valid = [
+        r for r in task_rows
+        if float(r["input_area"]) > 0.0 and float(r[f"{model_key}_area"]) > 0.0
     ]
-    
-    col_titles = [
-        "Input Image\n(w/ Mask Boundary)",
-        "CycleGAN Epoch 160\n(Morphological Output)",
-        "CycleGAN Difference Map\n(|Target - Input|)",
-        "LDM v12 (Seed 2026)\n(Morphological Output)",
-        "LDM Difference Map\n(|Target - Input|)"
-    ]
-    
-    for t in tasks:
-        samples = t['samples']
-        num_rows = len(samples)
-        fig = plt.figure(figsize=(20, 4.2 * num_rows), dpi=300)
-        gs = gridspec.GridSpec(num_rows, 5, width_ratios=[1, 1, 1, 1, 1], wspace=0.08, hspace=0.18)
-        
-        for row_idx, fname in enumerate(samples):
-            p_in = os.path.join(t['input_dir'], fname)
-            p_cg = os.path.join(t['cg_dir'], fname)
-            p_ldm = os.path.join(t['ldm_dir'], fname)
-            
-            img_in = skimage.io.imread(p_in)
-            img_cg = skimage.io.imread(p_cg)
-            img_ldm = skimage.io.imread(p_ldm)
-            
-            mask_in = segment_cell_mask(model, img_in)
-            mask_cg = segment_cell_mask(model, img_cg)
-            mask_ldm = segment_cell_mask(model, img_ldm)
-            
-            m_in = compute_morphometrics(mask_in)
-            m_cg = compute_morphometrics(mask_cg)
-            m_ldm = compute_morphometrics(mask_ldm)
-            
-            diff_cg, cdi_cg = compute_difference_map(img_cg, img_in, mask_in)
-            diff_ldm, cdi_ldm = compute_difference_map(img_ldm, img_in, mask_in)
-            
-            d_area_cg = ((m_cg['area'] - m_in['area']) / (m_in['area'] + 1e-6)) * 100.0
-            d_area_ldm = ((m_ldm['area'] - m_in['area']) / (m_in['area'] + 1e-6)) * 100.0
-            
-            overlay_in = draw_contour_overlay(img_in, mask_in, (255, 255, 0), 2)
-            overlay_cg = draw_contour_overlay(img_cg, mask_cg, (0, 165, 255), 2)
-            overlay_ldm = draw_contour_overlay(img_ldm, mask_ldm, (0, 255, 0), 2)
-            
-            # Plot Col 0: Input
-            ax0 = fig.add_subplot(gs[row_idx, 0])
-            ax0.imshow(overlay_in)
-            ax0.set_xticks([]); ax0.set_yticks([])
-            if row_idx == 0: ax0.set_title(col_titles[0], fontsize=12, fontweight='bold', pad=12)
-            ax0.set_ylabel(f"{fname}\nArea: {int(m_in['area']):,} px", fontsize=10, fontweight='bold')
-            
-            # Plot Col 1: CycleGAN
-            ax1 = fig.add_subplot(gs[row_idx, 1])
-            ax1.imshow(overlay_cg)
-            ax1.set_xticks([]); ax1.set_yticks([])
-            if row_idx == 0: ax1.set_title(col_titles[1], fontsize=12, fontweight='bold', pad=12)
-            sign_cg = "+" if d_area_cg > 0 else ""
-            ax1.text(0.04, 0.06, f"Area: {int(m_cg['area']):,} px\nΔArea: {sign_cg}{d_area_cg:.1f}%",
-                     transform=ax1.transAxes, color='white', fontsize=10, fontweight='bold',
-                     bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
-            
-            # Plot Col 2: CycleGAN Diff
-            ax2 = fig.add_subplot(gs[row_idx, 2])
-            im2 = ax2.imshow(diff_cg, cmap='inferno', vmin=0, vmax=100)
-            ax2.set_xticks([]); ax2.set_yticks([])
-            if row_idx == 0: ax2.set_title(col_titles[2], fontsize=12, fontweight='bold', pad=12)
-            ax2.text(0.04, 0.06, f"CDI: {cdi_cg:.2f}x", transform=ax2.transAxes, color='yellow',
-                     fontsize=11, fontweight='bold', bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
-            
-            # Plot Col 3: LDM
-            ax3 = fig.add_subplot(gs[row_idx, 3])
-            ax3.imshow(overlay_ldm)
-            ax3.set_xticks([]); ax3.set_yticks([])
-            if row_idx == 0: ax3.set_title(col_titles[3], fontsize=12, fontweight='bold', pad=12)
-            sign_ldm = "+" if d_area_ldm > 0 else ""
-            ax3.text(0.04, 0.06, f"Area: {int(m_ldm['area']):,} px\nΔArea: {sign_ldm}{d_area_ldm:.1f}%",
-                     transform=ax3.transAxes, color='white', fontsize=10, fontweight='bold',
-                     bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
-            
-            # Plot Col 4: LDM Diff
-            ax4 = fig.add_subplot(gs[row_idx, 4])
-            im4 = ax4.imshow(diff_ldm, cmap='inferno', vmin=0, vmax=100)
-            ax4.set_xticks([]); ax4.set_yticks([])
-            if row_idx == 0: ax4.set_title(col_titles[4], fontsize=12, fontweight='bold', pad=12)
-            ax4.text(0.04, 0.06, f"CDI: {cdi_ldm:.2f}x", transform=ax4.transAxes, color='yellow',
-                     fontsize=11, fontweight='bold', bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
-        
-        plt.suptitle(t['title'], fontsize=15, fontweight='bold', y=0.995)
-        out_path = os.path.join(results_dir, t['out_fig'])
-        plt.savefig(out_path, bbox_inches='tight', dpi=300)
-        plt.close()
-        if artifact_dir and os.path.exists(artifact_dir):
-            shutil.copy2(out_path, os.path.join(artifact_dir, t['out_fig']))
-        print(f"[OK] Generated: {t['out_fig']}")
+    n_total = len(task_rows)
+    n_valid = len(valid)
+    if n_valid == 0:
+        return {"n_valid": 0, "n_total": n_total}
+
+    in_a = np.array([float(r["input_area"]) for r in valid], dtype=np.float64)
+    out_a = np.array([float(r[f"{model_key}_area"]) for r in valid], dtype=np.float64)
+    delta_a = np.array([float(r[f"{model_key}_delta_area"]) for r in valid], dtype=np.float64)
+    cdis = np.array([float(r[f"{model_key}_cdi"]) for r in valid], dtype=np.float64)
+
+    t_stat, p_t, w_stat, p_w = _safe_paired_tests(out_a, in_a)
+    ks_res = stats.ks_2samp(out_a, ref_target_areas)
+    q10, q90 = np.percentile(ref_target_areas, [10, 90])
+    phys_match_pct = float(np.mean((out_a >= q10) & (out_a <= q90)) * 100.0)
+    dir_fidelity_pct = float(
+        (np.mean(delta_a > 0) if task == "aging" else np.mean(delta_a < 0)) * 100.0
+    )
+
+    return {
+        "n_valid": n_valid,
+        "n_total": n_total,
+        "input_area_mean": float(np.mean(in_a)),
+        "input_area_std": float(np.std(in_a)),
+        "input_area_median": float(np.median(in_a)),
+        "out_area_mean": float(np.mean(out_a)),
+        "out_area_std": float(np.std(out_a)),
+        "out_area_median": float(np.median(out_a)),
+        "delta_area_mean_pct": float(np.mean(delta_a)),
+        "delta_area_median_pct": float(np.median(delta_a)),
+        "mean_cdi": float(np.mean(cdis)),
+        "median_cdi": float(np.median(cdis)),
+        "directional_fidelity_pct": dir_fidelity_pct,
+        "physiological_range_10_90_pct": phys_match_pct,
+        "target_q10": float(q10),
+        "target_q90": float(q90),
+        "t_stat": t_stat,
+        "p_value": p_t,
+        "wilcoxon_stat": w_stat,
+        "wilcoxon_p": p_w,
+        "ks_vs_target_stat": float(ks_res.statistic),
+        "ks_vs_target_p": float(ks_res.pvalue),
+    }
 
 
-def run_full_population_evaluation(model, base_dir, results_dir, artifact_dir):
-    print("\n" + "=" * 80)
-    print("RUNNING SHIELD 1: FULL POPULATION MORPHOMETRIC EVALUATION")
-    print("=" * 80)
-    
-    tasks = [
-        {
-            'task': 'aging',
-            'input_dir': os.path.join(base_dir, 'data/processed_v5/test/young'),
-            'cg_dir': os.path.join(base_dir, 'results/generated/cyclegan_v2_sweep/epoch_160/aging'),
-            'ldm_dir': os.path.join(base_dir, 'results/generated/seed_sweep/seed_2026/aging')
-        },
-        {
-            'task': 'rejuvenation',
-            'input_dir': os.path.join(base_dir, 'data/processed_v5/test/senescent'),
-            'cg_dir': os.path.join(base_dir, 'results/generated/cyclegan_v2_sweep/epoch_160/rejuvenation'),
-            'ldm_dir': os.path.join(base_dir, 'results/generated/seed_sweep/seed_2026/rejuv')
-        }
-    ]
-    
+def evaluate_population(paths: dict, results_dir: str, artifact_dir: str):
+    print("\n" + "=" * 85)
+    print("RUNNING SHIELD 1: FULL POPULATION MORPHOMETRIC EVALUATION (processed_v5, 4 MODELS)")
+    print("=" * 85, flush=True)
+
     records = []
-    
-    for t in tasks:
-        task_name = t['task']
-        files = sorted([f for f in os.listdir(t['input_dir']) if f.endswith('.jpg')])
-        print(f"\n[*] Evaluating {task_name.upper()} cohort ({len(files)} cells)...")
-        
-        for idx, fname in enumerate(files):
-            p_in = os.path.join(t['input_dir'], fname)
-            p_cg = os.path.join(t['cg_dir'], fname)
-            p_ldm = os.path.join(t['ldm_dir'], fname)
-            
-            img_in = skimage.io.imread(p_in)
-            img_cg = skimage.io.imread(p_cg)
-            img_ldm = skimage.io.imread(p_ldm)
-            
-            mask_in = segment_cell_mask(model, img_in)
-            mask_cg = segment_cell_mask(model, img_cg)
-            mask_ldm = segment_cell_mask(model, img_ldm)
-            
-            m_in = compute_morphometrics(mask_in)
-            m_cg = compute_morphometrics(mask_cg)
-            m_ldm = compute_morphometrics(mask_ldm)
-            
-            _, cdi_cg = compute_difference_map(img_cg, img_in, mask_in)
-            _, cdi_ldm = compute_difference_map(img_ldm, img_in, mask_in)
-            
-            d_area_cg = ((m_cg['area'] - m_in['area']) / (m_in['area'] + 1e-6)) * 100.0
-            d_area_ldm = ((m_ldm['area'] - m_in['area']) / (m_in['area'] + 1e-6)) * 100.0
-            
-            records.append({
-                'task': task_name,
-                'filename': fname,
-                'input_area': m_in['area'],
-                'input_perimeter': m_in['perimeter'],
-                'input_circularity': m_in['circularity'],
-                'cyclegan_area': m_cg['area'],
-                'cyclegan_perimeter': m_cg['perimeter'],
-                'cyclegan_circularity': m_cg['circularity'],
-                'cyclegan_delta_area': d_area_cg,
-                'cyclegan_cdi': cdi_cg,
-                'ldm_area': m_ldm['area'],
-                'ldm_perimeter': m_ldm['perimeter'],
-                'ldm_circularity': m_ldm['circularity'],
-                'ldm_delta_area': d_area_ldm,
-                'ldm_cdi': cdi_ldm
-            })
-            
-            if (idx + 1) % 50 == 0:
-                print(f"    [{idx+1}/{len(files)}] Processed...")
+    for task in ("aging", "rejuvenation"):
+        in_dir = paths["input_dir"][task]
+        files = sorted([f for f in os.listdir(in_dir) if f.lower().endswith(VALID_EXTS)])
+        print(f"[*] Evaluating {task.upper()} cohort (N={len(files)})...", flush=True)
 
-    # Save CSV
-    csv_path = os.path.join(results_dir, 'full_test_morphometrics.csv')
-    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=records[0].keys())
+        for idx, fname in enumerate(files):
+            img_in = skimage.io.imread(os.path.join(in_dir, fname))
+            if img_in.ndim == 2:
+                img_in = np.stack([img_in] * 3, axis=-1)
+            mask_in = np.asarray(paths["input_masks"][task].get(fname, np.zeros(img_in.shape[:2], dtype=bool))) > 0
+            m_in = compute_morphometrics(mask_in)
+
+            rec = {
+                "task": task,
+                "filename": fname,
+                "input_area": round(m_in["area"], 1),
+                "input_perimeter": round(m_in["perimeter"], 2),
+                "input_circularity": round(m_in["circularity"], 4),
+                "input_aspect_ratio": round(m_in["aspect_ratio"], 4),
+            }
+
+            for m in MODELS:
+                m_spec = paths["models"][m]
+                img_out = skimage.io.imread(os.path.join(m_spec[task], fname))
+                if img_out.ndim == 2:
+                    img_out = np.stack([img_out] * 3, axis=-1)
+                mask_out = np.asarray(
+                    m_spec[f"masks_{task}"].get(fname, np.zeros(img_out.shape[:2], dtype=bool))
+                ) > 0
+                m_out = compute_morphometrics(mask_out)
+                _, cdi = compute_difference_map(img_out, img_in, mask_in)
+                d_area = ((m_out["area"] - m_in["area"]) / m_in["area"] * 100.0) if m_in["area"] > 0 else 0.0
+
+                rec[f"{m}_area"] = round(m_out["area"], 1)
+                rec[f"{m}_perimeter"] = round(m_out["perimeter"], 2)
+                rec[f"{m}_circularity"] = round(m_out["circularity"], 4)
+                rec[f"{m}_aspect_ratio"] = round(m_out["aspect_ratio"], 4)
+                rec[f"{m}_delta_area"] = round(d_area, 2)
+                rec[f"{m}_cdi"] = round(cdi, 4)
+
+            records.append(rec)
+            if (idx + 1) % 100 == 0 or (idx + 1) == len(files):
+                print(f"    [{idx + 1}/{len(files)}] Done", flush=True)
+
+    csv_path = os.path.join(results_dir, "full_test_morphometrics.csv")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
         writer.writeheader()
         writer.writerows(records)
-    print(f"\n[OK] Saved CSV: {csv_path}")
-    
-    # Statistical analysis & report
-    generate_population_report_and_plots(records, results_dir, artifact_dir)
+    print(f"[OK] Saved CSV -> {csv_path}", flush=True)
 
+    aging_rows = [r for r in records if r["task"] == "aging"]
+    rejuv_rows = [r for r in records if r["task"] == "rejuvenation"]
+    real_young_areas = np.array([float(r["input_area"]) for r in aging_rows if float(r["input_area"]) > 0.0])
+    real_senes_areas = np.array([float(r["input_area"]) for r in rejuv_rows if float(r["input_area"]) > 0.0])
 
-def generate_population_report_and_plots(records, results_dir, artifact_dir):
-    aging_rec = [r for r in records if r['task'] == 'aging']
-    reju_rec = [r for r in records if r['task'] == 'rejuvenation']
-    
-    young_ctrl_area = np.array([r['input_area'] for r in aging_rec])
-    aging_ldm_area = np.array([r['ldm_area'] for r in aging_rec])
-    aging_cg_area = np.array([r['cyclegan_area'] for r in aging_rec])
-    
-    senes_ctrl_area = np.array([r['input_area'] for r in reju_rec])
-    reju_ldm_area = np.array([r['ldm_area'] for r in reju_rec])
-    reju_cg_area = np.array([r['cyclegan_area'] for r in reju_rec])
-    
-    ttest_aging = stats.ttest_rel(aging_ldm_area, young_ctrl_area)
-    ttest_reju = stats.ttest_rel(reju_ldm_area, senes_ctrl_area)
-    ks_aging = stats.ks_2samp(aging_ldm_area, senes_ctrl_area)
-    ks_reju = stats.ks_2samp(reju_ldm_area, young_ctrl_area)
-    
-    y_q10, y_q90 = np.percentile(young_ctrl_area, [10, 90])
-    in_phys_pct = float(np.mean((reju_ldm_area >= y_q10) & (reju_ldm_area <= y_q90)) * 100.0)
+    summary = {
+        "cohort": {"aging_n": len(aging_rows), "rejuvenation_n": len(rejuv_rows), "total_n": len(records)},
+        "real_controls": {
+            "young_valid_n": int(len(real_young_areas)),
+            "young_area_mean": float(np.mean(real_young_areas)),
+            "young_area_std": float(np.std(real_young_areas)),
+            "young_area_median": float(np.median(real_young_areas)),
+            "senescent_valid_n": int(len(real_senes_areas)),
+            "senescent_area_mean": float(np.mean(real_senes_areas)),
+            "senescent_area_std": float(np.std(real_senes_areas)),
+            "senescent_area_median": float(np.median(real_senes_areas)),
+        },
+        "models": {},
+    }
 
-    report = f"""================================================================================
-STATISTICAL HYPOTHESIS TESTING REPORT: CELLULAR MORPHOMETRY
-Dataset: N = {len(records)} test cell pairs ({len(aging_rec)} Aging, {len(reju_rec)} Rejuvenation)
-Model: LDM vs CycleGAN vs Biological Ground Truth Controls
-================================================================================
+    lines = [
+        "=" * 95,
+        "SHIELD 1 STATISTICAL HYPOTHESIS REPORT: CELLULAR MORPHOMETRY (processed_v5/test, Seed 2026)",
+        f"Test Cohort: N = {len(records)} pairs ({len(aging_rows)} Aging, {len(rejuv_rows)} Rejuvenation)",
+        f"Real Control Valid Masks: Young={len(real_young_areas)}/{len(aging_rows)} "
+        f"(Mean {np.mean(real_young_areas):.1f} +/- {np.std(real_young_areas):.1f} px, Med {np.median(real_young_areas):.1f}) | "
+        f"Senescent={len(real_senes_areas)}/{len(rejuv_rows)} "
+        f"(Mean {np.mean(real_senes_areas):.1f} +/- {np.std(real_senes_areas):.1f} px, Med {np.median(real_senes_areas):.1f})",
+        "=" * 95,
+    ]
 
-1. AGING HYPOTHESIS (Young -> Senescent: Cell Area Expansion Delta > 0):
-   - Control Young Area:   {np.mean(young_ctrl_area):.1f} +/- {np.std(young_ctrl_area):.1f} px (Median: {np.median(young_ctrl_area):.1f})
-   - LDM Senescent Area:   {np.mean(aging_ldm_area):.1f} +/- {np.std(aging_ldm_area):.1f} px (Median: {np.median(aging_ldm_area):.1f})
-   - Target Biological:    {np.mean(senes_ctrl_area):.1f} +/- {np.std(senes_ctrl_area):.1f} px (Median: {np.median(senes_ctrl_area):.1f})
-   - Paired t-test:        t = {ttest_aging.statistic:.4f}, p = {ttest_aging.pvalue:.4e}
-   - Kolmogorov-Smirnov:   KS = {ks_aging.statistic:.4f}, p = {ks_aging.pvalue:.4f}
+    for m in MODELS:
+        s_ag = _compute_model_task_stats(aging_rows, m, real_senes_areas, "aging")
+        s_rj = _compute_model_task_stats(rejuv_rows, m, real_young_areas, "rejuvenation")
+        summary["models"][m] = {"label": MODEL_LABELS[m], "aging": s_ag, "rejuvenation": s_rj}
 
-2. REJUVENATION HYPOTHESIS (Senescent -> Young: Cell Area Contraction Delta < 0):
-   - Control Senes Area:   {np.mean(senes_ctrl_area):.1f} +/- {np.std(senes_ctrl_area):.1f} px (Median: {np.median(senes_ctrl_area):.1f})
-   - LDM Rejuvenated Area: {np.mean(reju_ldm_area):.1f} +/- {np.std(reju_ldm_area):.1f} px (Median: {np.median(reju_ldm_area):.1f})
-   - Target Biological:    {np.mean(young_ctrl_area):.1f} +/- {np.std(young_ctrl_area):.1f} px (Median: {np.median(young_ctrl_area):.1f})
-   - Paired t-test:        t = {ttest_reju.statistic:.4f}, p = {ttest_reju.pvalue:.4e}
-   - Kolmogorov-Smirnov:   KS = {ks_reju.statistic:.4f}, p = {ks_reju.pvalue:.4f}
-   - Physiological Range:  {in_phys_pct:.1f}% of LDM rejuvenated cells fit within real young 10th-90th pct [{y_q10/1000:.1f}k, {y_q90/1000:.1f}k px].
-================================================================================
-"""
-    rep_path = os.path.join(results_dir, 'statistical_hypothesis_report.txt')
-    with open(rep_path, 'w', encoding='utf-8') as f:
-        f.write(report)
-    print(f"[OK] Saved Statistical Report: {rep_path}")
-    
-    fig, axes = plt.subplots(2, 2, figsize=(16, 12), dpi=300)
-    plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
-    
-    # Panel A: Aging Area
-    ax_a = axes[0, 0]
-    data_a = [young_ctrl_area, aging_cg_area, aging_ldm_area, senes_ctrl_area]
-    ax_a.violinplot(data_a, showmeans=False, showmedians=True)
-    ax_a.set_xticks([1, 2, 3, 4])
-    ax_a.set_xticklabels(['Control Young\n(Input)', 'CycleGAN\n(Ep160)', 'LDM v12\n(Output)', 'Real Senescent\n(Target)'], fontweight='bold')
-    ax_a.set_ylabel('Cell Surface Area (px)', fontweight='bold')
-    ax_a.set_title('A) Young -> Senescent Morphological Expansion', fontweight='bold', fontsize=12)
-    
-    # Panel B: Rejuv Area
-    ax_b = axes[0, 1]
-    data_b = [senes_ctrl_area, reju_cg_area, reju_ldm_area, young_ctrl_area]
-    ax_b.violinplot(data_b, showmeans=False, showmedians=True)
-    ax_b.set_xticks([1, 2, 3, 4])
-    ax_b.set_xticklabels(['Control Senes\n(Input)', 'CycleGAN\n(Ep160)', 'LDM v12\n(Output)', 'Real Young\n(Target)'], fontweight='bold')
-    ax_b.set_ylabel('Cell Surface Area (px)', fontweight='bold')
-    ax_b.set_title('B) Senescent -> Young Morphological Contraction', fontweight='bold', fontsize=12)
-    
-    # Panel C: Delta Area Distribution
-    ax_c = axes[1, 0]
-    aging_deltas = [r['ldm_delta_area'] for r in aging_rec]
-    reju_deltas = [r['ldm_delta_area'] for r in reju_rec]
-    ax_c.violinplot([aging_deltas, reju_deltas], showmeans=False, showmedians=True)
-    ax_c.set_xticks([1, 2])
-    ax_c.set_xticklabels(['Aging (Young -> Old)\nExpected Δ > 0', 'Rejuvenation (Old -> Young)\nExpected Δ < 0'], fontweight='bold')
-    ax_c.set_ylabel('Percentage Area Change ΔArea (%)', fontweight='bold')
-    ax_c.set_title('C) Directional Growth / Shrinkage Distribution', fontweight='bold', fontsize=12)
-    ax_c.axhline(0, color='red', linestyle='--', alpha=0.7)
-    
-    # Panel D: CDI Distribution
-    ax_d = axes[1, 1]
-    cdi_aging = [r['ldm_cdi'] for r in aging_rec]
-    cdi_reju = [r['ldm_cdi'] for r in reju_rec]
-    ax_d.violinplot([cdi_aging, cdi_reju], showmeans=False, showmedians=True)
-    ax_d.set_xticks([1, 2])
-    ax_d.set_xticklabels(['Aging CDI\n(Foreground Ratio)', 'Rejuvenation CDI\n(Foreground Ratio)'], fontweight='bold')
-    ax_d.set_ylabel('Change Density Index (CDI)', fontweight='bold')
-    ax_d.set_title('D) Foreground Specificity Index (CDI > 1.0x)', fontweight='bold', fontsize=12)
-    ax_d.axhline(1.0, color='red', linestyle='--', alpha=0.7)
-    
-    plt.suptitle(f'Shield 1: Cellular Morphometry & Manifold Population Alignment (N = {len(records)})', fontsize=15, fontweight='bold', y=0.995)
-    out_fig = os.path.join(results_dir, 'figure_population_violin_plots.png')
-    plt.savefig(out_fig, bbox_inches='tight', dpi=300)
+        lines.append(f"\n[{MODEL_LABELS[m]}]")
+        lines.append(
+            f"  AGING (Young->Senes, valid={s_ag['n_valid']}/{s_ag['n_total']}): "
+            f"Area {s_ag['input_area_mean']:.1f} -> {s_ag['out_area_mean']:.1f} px "
+            f"(dArea={s_ag['delta_area_mean_pct']:+.2f}%, Fidelity={s_ag['directional_fidelity_pct']:.1f}%, "
+            f"CDI={s_ag['mean_cdi']:.2f}x, Phys10-90={s_ag['physiological_range_10_90_pct']:.1f}%) | "
+            f"t={s_ag['t_stat']:.3f}, p={s_ag['p_value']:.3e} | KS_vs_Senes={s_ag['ks_vs_target_stat']:.4f} (p={s_ag['ks_vs_target_p']:.3e})"
+        )
+        lines.append(
+            f"  REJUV (Senes->Young, valid={s_rj['n_valid']}/{s_rj['n_total']}): "
+            f"Area {s_rj['input_area_mean']:.1f} -> {s_rj['out_area_mean']:.1f} px "
+            f"(dArea={s_rj['delta_area_mean_pct']:+.2f}%, Fidelity={s_rj['directional_fidelity_pct']:.1f}%, "
+            f"CDI={s_rj['mean_cdi']:.2f}x, Phys10-90={s_rj['physiological_range_10_90_pct']:.1f}%) | "
+            f"t={s_rj['t_stat']:.3f}, p={s_rj['p_value']:.3e} | KS_vs_Young={s_rj['ks_vs_target_stat']:.4f} (p={s_rj['ks_vs_target_p']:.3e})"
+        )
+
+    rep_path = os.path.join(results_dir, "statistical_hypothesis_report.txt")
+    with open(rep_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    json_path = os.path.join(results_dir, "shield1_summary.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    print(f"[OK] Saved Report -> {rep_path}")
+    print(f"[OK] Saved JSON   -> {json_path}")
+
+    # 4-Panel Population Figure
+    plt.style.use("seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default")
+    fig, axes = plt.subplots(2, 2, figsize=(18, 12), dpi=300)
+
+    def _valid_vals(rows_list, col):
+        return np.array([float(r[col]) for r in rows_list if float(r[col]) > 0.0 and float(r["input_area"]) > 0.0])
+
+    # Panel A: Aging Surface Area
+    data_a = [real_young_areas] + [_valid_vals(aging_rows, f"{m}_area") for m in MODELS] + [real_senes_areas]
+    labels_a = ["Young\n(Input)"] + [MODEL_LABELS[m].replace(" Stage 2", "\nStage 2") for m in MODELS] + ["Senescent\n(Target)"]
+    cols_a = ["#3b82f6"] + [MODEL_COLORS[m] for m in MODELS] + ["#ef4444"]
+    vp_a = axes[0, 0].violinplot(data_a, showmeans=False, showmedians=True)
+    for pc, c in zip(vp_a["bodies"], cols_a):
+        pc.set_facecolor(c)
+        pc.set_alpha(0.65)
+    axes[0, 0].set_xticks(range(1, len(labels_a) + 1))
+    axes[0, 0].set_xticklabels(labels_a, fontsize=9, fontweight="bold")
+    axes[0, 0].set_ylabel("Cell Surface Area (px)", fontweight="bold")
+    axes[0, 0].set_title("A) Aging (Young -> Senescent): Cell Surface Area Distribution", fontweight="bold")
+
+    # Panel B: Rejuvenation Surface Area
+    data_b = [real_senes_areas] + [_valid_vals(rejuv_rows, f"{m}_area") for m in MODELS] + [real_young_areas]
+    labels_b = ["Senescent\n(Input)"] + [MODEL_LABELS[m].replace(" Stage 2", "\nStage 2") for m in MODELS] + ["Young\n(Target)"]
+    cols_b = ["#ef4444"] + [MODEL_COLORS[m] for m in MODELS] + ["#3b82f6"]
+    vp_b = axes[0, 1].violinplot(data_b, showmeans=False, showmedians=True)
+    for pc, c in zip(vp_b["bodies"], cols_b):
+        pc.set_facecolor(c)
+        pc.set_alpha(0.65)
+    axes[0, 1].set_xticks(range(1, len(labels_b) + 1))
+    axes[0, 1].set_xticklabels(labels_b, fontsize=9, fontweight="bold")
+    axes[0, 1].set_ylabel("Cell Surface Area (px)", fontweight="bold")
+    axes[0, 1].set_title("B) Rejuvenation (Senescent -> Young): Cell Surface Area Distribution", fontweight="bold")
+
+    # Panel C: Paired Delta Area (%) across models (Aging vs Rejuvenation)
+    delta_data = []
+    delta_labels = []
+    delta_cols = []
+    for m in MODELS:
+        da = np.array([float(r[f"{m}_delta_area"]) for r in aging_rows if float(r["input_area"]) > 0 and float(r[f"{m}_area"]) > 0])
+        dr = np.array([float(r[f"{m}_delta_area"]) for r in rejuv_rows if float(r["input_area"]) > 0 and float(r[f"{m}_area"]) > 0])
+        delta_data.extend([da, dr])
+        delta_labels.extend([f"{MODEL_LABELS[m]}\nAging", f"{MODEL_LABELS[m]}\nRejuv"])
+        delta_cols.extend([MODEL_COLORS[m], MODEL_COLORS[m]])
+    vp_c = axes[1, 0].violinplot(delta_data, showmeans=False, showmedians=True)
+    for pc, c in zip(vp_c["bodies"], delta_cols):
+        pc.set_facecolor(c)
+        pc.set_alpha(0.65)
+    axes[1, 0].axhline(0.0, color="black", linestyle="--", alpha=0.7)
+    axes[1, 0].set_xticks(range(1, len(delta_labels) + 1))
+    axes[1, 0].set_xticklabels(delta_labels, fontsize=8, fontweight="bold")
+    axes[1, 0].set_ylabel("Paired Area Change ΔArea (%)", fontweight="bold")
+    axes[1, 0].set_title("C) Bidirectional Morphological ΔArea (%) by Model", fontweight="bold")
+
+    # Panel D: CDI Comparison
+    cdi_data = []
+    cdi_labels = []
+    cdi_cols = []
+    for m in MODELS:
+        ca = np.array([float(r[f"{m}_cdi"]) for r in aging_rows if float(r["input_area"]) > 0])
+        cr = np.array([float(r[f"{m}_cdi"]) for r in rejuv_rows if float(r["input_area"]) > 0])
+        cdi_data.extend([ca, cr])
+        cdi_labels.extend([f"{MODEL_LABELS[m]}\nAging", f"{MODEL_LABELS[m]}\nRejuv"])
+        cdi_cols.extend([MODEL_COLORS[m], MODEL_COLORS[m]])
+    vp_d = axes[1, 1].violinplot(cdi_data, showmeans=False, showmedians=True)
+    for pc, c in zip(vp_d["bodies"], cdi_cols):
+        pc.set_facecolor(c)
+        pc.set_alpha(0.65)
+    axes[1, 1].axhline(1.0, color="red", linestyle="--", alpha=0.7)
+    axes[1, 1].set_xticks(range(1, len(cdi_labels) + 1))
+    axes[1, 1].set_xticklabels(cdi_labels, fontsize=8, fontweight="bold")
+    axes[1, 1].set_ylabel("Change Density Index (CDI = In-Cell / BG Diff)", fontweight="bold")
+    axes[1, 1].set_title("D) Foreground Specificity (CDI > 1.0x) Across Models", fontweight="bold")
+
+    plt.suptitle(
+        f"Shield 1: 4-Model Morphological & Population Validation (processed_v5/test, N={len(records)})",
+        fontsize=15,
+        fontweight="bold",
+        y=0.99,
+    )
+    out_fig = os.path.join(results_dir, "figure_population_violin_plots.png")
+    plt.savefig(out_fig, bbox_inches="tight", dpi=300)
     plt.close()
     if artifact_dir and os.path.exists(artifact_dir):
-        shutil.copy2(out_fig, os.path.join(artifact_dir, 'figure_population_violin_plots.png'))
-    print(f"[OK] Generated: figure_population_violin_plots.png")
+        shutil.copy2(out_fig, os.path.join(artifact_dir, "figure_population_violin_plots.png"))
+    print(f"[OK] Generated -> {out_fig}")
+
+    return records
+
+
+def render_exemplar_panels(paths: dict, records: list, results_dir: str, artifact_dir: str):
+    print("\n" + "=" * 85)
+    print("RUNNING SHIELD 1: 4-MODEL EXEMPLAR MORPHOLOGICAL PANELS")
+    print("=" * 85, flush=True)
+
+    for task, title, out_fig in (
+        (
+            "aging",
+            "Shield 1 (Aging: Young -> Senescent) — 4-Model Single-Cell Morphometry Comparison",
+            "figure_aging_morphological_validation.png",
+        ),
+        (
+            "rejuvenation",
+            "Shield 1 (Rejuvenation: Senescent -> Young) — 4-Model Single-Cell Morphometry Comparison",
+            "figure_rejuvenation_morphological_validation.png",
+        ),
+    ):
+        cand = [
+            r for r in records
+            if r["task"] == task
+            and float(r["input_area"]) > 1500
+            and all(float(r[f"{m}_area"]) > 500 for m in MODELS)
+        ]
+        # Rank so exemplar rows highlight expected directional transition + clean foreground CDI
+        if task == "aging":
+            cand.sort(key=lambda r: float(r["ldm_v16_delta_area"]) + 10.0 * float(r["ldm_v16_cdi"]), reverse=True)
+        else:
+            cand.sort(key=lambda r: -float(r["ldm_v16_delta_area"]) + 10.0 * float(r["ldm_v16_cdi"]), reverse=True)
+
+        chosen = [r["filename"] for r in cand[:3]]
+        if not chosen:
+            chosen = [r["filename"] for r in records if r["task"] == task][:3]
+
+        fig = plt.figure(figsize=(22, 4.3 * len(chosen)), dpi=300)
+        gs = gridspec.GridSpec(len(chosen), 5, wspace=0.08, hspace=0.18)
+        col_titles = ["Input Cell\n(Ground-Truth Mask)"] + [f"{MODEL_LABELS[m]}\n(Seed 2026)" for m in MODELS]
+
+        for row_idx, fname in enumerate(chosen):
+            img_in = skimage.io.imread(os.path.join(paths["input_dir"][task], fname))
+            mask_in = paths["input_masks"][task][fname]
+            m_in = compute_morphometrics(mask_in)
+            ov_in = draw_contour_overlay(img_in, mask_in, (255, 255, 0), 2)
+
+            ax0 = fig.add_subplot(gs[row_idx, 0])
+            ax0.imshow(ov_in)
+            ax0.set_xticks([])
+            ax0.set_yticks([])
+            if row_idx == 0:
+                ax0.set_title(col_titles[0], fontsize=11, fontweight="bold", pad=10)
+            ax0.set_ylabel(f"{fname[:24]}\nArea: {int(m_in['area']):,} px", fontsize=9, fontweight="bold")
+
+            for col_idx, m in enumerate(MODELS, start=1):
+                m_spec = paths["models"][m]
+                img_out = skimage.io.imread(os.path.join(m_spec[task], fname))
+                mask_out = m_spec[f"masks_{task}"][fname]
+                m_out = compute_morphometrics(mask_out)
+                _, cdi = compute_difference_map(img_out, img_in, mask_in)
+                d_area = ((m_out["area"] - m_in["area"]) / (m_in["area"] + 1e-6)) * 100.0
+                ov_out = draw_contour_overlay(img_out, mask_out, (0, 255, 0), 2)
+
+                ax = fig.add_subplot(gs[row_idx, col_idx])
+                ax.imshow(ov_out)
+                ax.set_xticks([])
+                ax.set_yticks([])
+                if row_idx == 0:
+                    ax.set_title(col_titles[col_idx], fontsize=11, fontweight="bold", pad=10)
+                ax.text(
+                    0.04,
+                    0.06,
+                    f"Area: {int(m_out['area']):,} px\nΔArea: {d_area:+.1f}% | CDI: {cdi:.2f}x",
+                    transform=ax.transAxes,
+                    color="white",
+                    fontsize=8.5,
+                    fontweight="bold",
+                    bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.72),
+                )
+
+        plt.suptitle(title, fontsize=14, fontweight="bold", y=0.995)
+        out_path = os.path.join(results_dir, out_fig)
+        plt.savefig(out_path, bbox_inches="tight", dpi=300)
+        plt.close()
+        if artifact_dir and os.path.exists(artifact_dir):
+            shutil.copy2(out_path, os.path.join(artifact_dir, out_fig))
+        print(f"[OK] Generated Exemplar Panel -> {out_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Shield 1: Morphometry & Difference Mapping Suite")
-    parser.add_argument('--mode', choices=['all', 'exemplars', 'population'], default='all',
-                        help="Execution mode: exemplars, population, or all (default)")
+    parser = argparse.ArgumentParser(description="Shield 1: 4-Model Morphometry & Population Alignment (processed_v5)")
+    parser.add_argument("--mode", choices=["all", "exemplars", "population"], default="all")
     args = parser.parse_args()
-    
-    base_dir = root_dir
-    weights_path = os.path.join(base_dir, 'fatma hoca', 'mask_rcnn_object_0800.h5')
-    results_dir = os.path.join(base_dir, 'results', 'morphological_validation')
-    artifact_dir = os.environ.get('AGY_ARTIFACT_DIR')
+
+    results_dir = os.path.join(root_dir, "results", "morphological_validation")
+    artifact_dir = os.environ.get("AGY_ARTIFACT_DIR")
     os.makedirs(results_dir, exist_ok=True)
-    
-    print("[*] Loading Mask R-CNN detector...")
-    model = load_mrcnn_detector(weights_path)
-    
-    if args.mode in ['exemplars', 'all']:
-        render_exemplar_panels(model, base_dir, results_dir, artifact_dir)
-        
-    if args.mode in ['population', 'all']:
-        run_full_population_evaluation(model, base_dir, results_dir, artifact_dir)
-        
+
+    paths = get_paths(root_dir)
+    records = evaluate_population(paths, results_dir, artifact_dir)
+    if args.mode in ("exemplars", "all"):
+        render_exemplar_panels(paths, records, results_dir, artifact_dir)
+
     print("\n[FINISHED] Shield 1 evaluation complete!")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

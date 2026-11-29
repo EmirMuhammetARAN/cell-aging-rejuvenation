@@ -5,14 +5,19 @@ diffusers
 transformers
 accelerate
 peft
+timm
 
 lpips
 pytorch-fid
 numpy
+pandas
 pillow
 opencv-python
 scipy
 scikit-learn
+scikit-image
+matplotlib
+gradio
 safetensors
 huggingface_hub
 tqdm

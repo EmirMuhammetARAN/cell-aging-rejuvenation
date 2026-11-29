@@ -195,7 +195,7 @@ def main():
         draw_p = ImageDraw.Draw(panel_img)
         
         # Main panel header
-        panel_title = f"{label_name.capitalize()} Cells (Classifier v2)"
+        panel_title = f"{label_name.capitalize()} Cells (Classifier v2.5)"
         draw_p.rectangle([0, 0, w_panel, panel_header_h], fill=header_color)
         bbox = draw_p.textbbox((0, 0), panel_title, font=font_panel)
         tw = bbox[2] - bbox[0]
@@ -266,7 +266,7 @@ def main():
     final_canvas.save(out_fig, quality=95)
     print(f"\n[OK] Saved master preprint figure: {out_fig}")
     
-    if os.path.exists(ARTIFACT_DIR):
+    if ARTIFACT_DIR and os.path.exists(ARTIFACT_DIR):
         art_out = os.path.join(ARTIFACT_DIR, 'preprint_figure4_gradcam.png')
         shutil.copy2(out_fig, art_out)
         print(f"[OK] Copied to artifact directory: {art_out}")
