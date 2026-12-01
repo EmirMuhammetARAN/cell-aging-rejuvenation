@@ -43,6 +43,7 @@ STEPS = [
     ("trajectory_stats_v16", [PY, "-u", "src/evaluation/trajectory_stats_v16.py"]),
     ("ldm_val_sweep_matched", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"]),  # natively resumable
     ("check_ldm_epochs", check_ldm_epochs),
+    ("identity_control", [PY, "-u", "src/inference/identity_control_v5.py"]),
     ("mrcnn_cyclegan_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cyclegan", "--force"]),
     ("mrcnn_cut_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cut", "--force"]),
     ("table4_3", [PY, "-u", "src/inference/eval_table4_3.py", "--split", "test"]),
