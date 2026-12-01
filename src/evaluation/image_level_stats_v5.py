@@ -10,6 +10,7 @@ far too small. This script therefore:
   1. Scores every crop once (cached) with
        - Classifier v2.5 (ResNet-18, binary young/senescent)          -> independent of all generators
        - PassageClock v3.5 (ConvNeXt-S)                               -> CIRCULAR for LDM v16 (it made v16's labels)
+       - PassageClock v3.5 on neutral-gray masked crops               -> same preprocessing as v16's label generation
        - Independent PassageClock (DenseNet-121, fibroblast-only)     -> independent of all generators
        - InceptionV3 pool3 and DINOv2-S features                      -> KID
   2. Computes all summary metrics with a cluster bootstrap that resamples SOURCE IMAGES
@@ -69,6 +70,37 @@ def model_dirs(seed):
     }
 
 
+MASK_CACHE = {
+    ("REAL", "young"): "mrcnn_masks_v5_input_young.npy", ("REAL", "senescent"): "mrcnn_masks_v5_input_senescent.npy",
+    ("CUT", "aging"): "mrcnn_masks_v5_cut_aging.npy", ("CUT", "rejuv"): "mrcnn_masks_v5_cut_rejuv.npy",
+    ("CycleGAN", "aging"): "mrcnn_masks_v5_cyclegan_aging.npy", ("CycleGAN", "rejuv"): "mrcnn_masks_v5_cyclegan_rejuv.npy",
+    ("LDM_v12", "aging"): "mrcnn_masks_v5_ldm_v12_aging.npy", ("LDM_v12", "rejuv"): "mrcnn_masks_v5_ldm_v12_rejuv.npy",
+    ("LDM_v16", "aging"): "mrcnn_masks_v5_ldm_v16_aging.npy", ("LDM_v16", "rejuv"): "mrcnn_masks_v5_ldm_v16_rejuv.npy",
+}
+
+
+def load_masks(model, cond):
+    """Mask R-CNN cell masks (scratch/*.npy, {filename: bool HxW}); {} if missing."""
+    p = os.path.join(ROOT, "scratch", MASK_CACHE[(model, cond)])
+    if not os.path.exists(p):
+        print(f"[WARN] mask cache missing: {p} -> masked v3.5 will be NaN")
+        return {}
+    a = np.load(p, allow_pickle=True)
+    return a.item() if a.ndim == 0 else dict(a)
+
+
+def neutral_gray(x, files, masks):
+    """Same preprocessing as compute_neutral_masked_ages.py: grayscale, background (outside mask) = 128/255."""
+    g = (0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]).expand(-1, 3, -1, -1).clone()
+    ok = np.zeros(len(files), dtype=bool)
+    for i, f in enumerate(files):
+        m = masks.get(f)
+        if m is not None and m.sum() > 0:
+            g[i][:, ~torch.from_numpy(np.asarray(m, dtype=bool))] = 128.0 / 255.0
+            ok[i] = True
+    return g, ok
+
+
 def source_image(fname):
     """senescent_MSCs_10040_81.jpg -> senescent_MSCs_10040 (the field of view the crop was cut from)."""
     return os.path.splitext(fname)[0].rsplit("_", 1)[0]
@@ -78,8 +110,11 @@ def list_imgs(d):
     return sorted(f for f in os.listdir(d) if f.lower().endswith((".png", ".jpg", ".jpeg")))
 
 
-def iter_batches(folder, files, bs=24):
+def iter_batches(folder, files, bs=24, with_names=False):
     for i in range(0, len(files), bs):
+        if with_names:
+            yield files[i:i + bs], torch.stack([TF.to_tensor(Image.open(os.path.join(folder, f)).convert("RGB")) for f in files[i:i + bs]])
+            continue
         yield torch.stack([TF.to_tensor(Image.open(os.path.join(folder, f)).convert("RGB")) for f in files[i:i + bs]])
 
 
@@ -101,14 +136,19 @@ class Scorers:
                                       num_classes=0, img_size=224).to(DEVICE).eval()
 
     @torch.no_grad()
-    def score_folder(self, folder):
+    def score_folder(self, folder, masks=None):
         files = list_imgs(folder)
-        p_sen, pas_v35, pas_ind, f_inc, f_dino = [], [], [], [], []
-        for x in iter_batches(folder, files):
+        masks = masks or {}
+        p_sen, pas_v35, pas_v35m, pas_ind, f_inc, f_dino = [], [], [], [], [], []
+        for names, x in iter_batches(folder, files, with_names=True):
             xd = x.to(DEVICE)
             xn = (xd - IMNET_MEAN.to(DEVICE)) / IMNET_STD.to(DEVICE)
             p_sen.append(F.softmax(self.cls(xn), dim=1)[:, 1].cpu().numpy())
             pas_v35.append(predict_passages(self.clock, x, device=DEVICE, meta=self.clock_meta))
+            xm, ok = neutral_gray(x, names, masks)
+            pm = predict_passages(self.clock, xm, device=DEVICE, meta=self.clock_meta)
+            pm[~ok] = np.nan
+            pas_v35m.append(pm)
             if self.indep is not None:
                 pas_ind.append(predict_passages(self.indep, x, device=DEVICE, meta=self.indep_meta))
             f_inc.append(self.inc(xd)[0].squeeze(-1).squeeze(-1).cpu().numpy())
@@ -120,6 +160,7 @@ class Scorers:
             "source_image": [source_image(f) for f in files],
             "p_senescent": np.concatenate(p_sen),
             "passage_v35": np.concatenate(pas_v35),
+            "passage_v35_masked": np.concatenate(pas_v35m),
             "passage_indep": np.concatenate(pas_ind) if pas_ind else np.full(n, np.nan),
         }, np.concatenate(f_inc), np.concatenate(f_dino)
 
@@ -177,7 +218,7 @@ def main():
     cache = os.path.join(OUT_DIR, f"per_crop_scores_seed{args.seed}.pkl")
     if os.path.exists(cache) and not args.rescore:
         store = pd.read_pickle(cache)
-        if os.path.exists(INDEP_CLOCK) and store["rows"]["passage_indep"].isna().all():
+        if "passage_v35_masked" not in store["rows"] or (os.path.exists(INDEP_CLOCK) and store["rows"]["passage_indep"].isna().all()):
             print("[*] Cache lacks independent clock scores -> rescoring.")
             store = None
     else:
@@ -191,7 +232,7 @@ def main():
             jobs += [(m, "aging", d["aging"]), (m, "rejuv", d["rejuv"])]
         for model, cond, folder in jobs:
             print(f"[*] Scoring {model}/{cond}: {folder}")
-            s, fi, fd = sc.score_folder(folder)
+            s, fi, fd = sc.score_folder(folder, load_masks(model, cond))
             df = pd.DataFrame(s)
             df["model"], df["cond"] = model, cond
             rows.append(df)
@@ -211,9 +252,10 @@ def main():
         a = cluster_boot(lambda r: correct[r].mean() * 100, g, args.B, rng)
         p1 = cluster_boot(lambda r: df["passage_v35"].values[r].mean(), g, args.B, rng)
         p2 = cluster_boot(lambda r: np.nanmean(df["passage_indep"].values[r]), g, args.B, rng)
+        p3 = cluster_boot(lambda r: np.nanmean(df["passage_v35_masked"].values[r]), g, args.B, rng)
         summary.append({"model": name, "direction": "-", "n_crops": len(df), "n_source_images": len(set(g)),
                         "classifier_acc_pct": fmt(*a[:3], 1), "passage_v35": fmt(*p1[:3]),
-                        "passage_indep": fmt(*p2[:3])})
+                        "passage_indep": fmt(*p2[:3]), "passage_v35_masked": fmt(*p3[:3])})
 
     # ---- Generated outputs
     for model in ["CUT", "CycleGAN", "LDM_v12", "LDM_v16"]:
@@ -226,6 +268,7 @@ def main():
             correct = ((gen["p_senescent"].values >= 0.5).astype(int) == target).astype(float)
             d35 = gen["passage_v35"].values - src["passage_v35"].values
             dind = gen["passage_indep"].values - src["passage_indep"].values
+            d35m = gen["passage_v35_masked"].values - src["passage_v35_masked"].values
 
             fi_all, fd_all = FEATS[(model, cond)]
             gfiles = R[(R.model == model) & (R.cond == cond)]["file"].tolist()
@@ -237,15 +280,18 @@ def main():
             a = cluster_boot(lambda r: correct[r].mean() * 100, g, args.B, rng)
             b35 = cluster_boot(lambda r: d35[r].mean(), g, args.B, rng)
             bind = cluster_boot(lambda r: np.nanmean(dind[r]), g, args.B, rng)
+            b35m = cluster_boot(lambda r: np.nanmean(d35m[r]), g, args.B, rng)
             kb = max(200, args.B // 10)  # KID is costlier
             ki = cluster_boot(lambda r: kid(fi[r], ri), g, kb, rng)
             kd = cluster_boot(lambda r: kid(fd[r], rd), g, kb, rng)
-            per_model_boot[(model, cond)] = {"correct": correct, "d35": d35, "dind": dind, "groups": g, "files": common}
+            per_model_boot[(model, cond)] = {"correct": correct, "d35": d35, "d35m": d35m, "dind": dind, "groups": g, "files": common}
             summary.append({
                 "model": model, "direction": cond, "n_crops": len(common), "n_source_images": len(set(g)),
                 "classifier_acc_pct": fmt(*a[:3], 1),
                 "delta_passage_v35 (circular for v16)": fmt(*b35[:3]),
                 "delta_passage_indep": fmt(*bind[:3]),
+                "delta_passage_v35_masked (label-consistent)": fmt(*b35m[:3]),
+                "n_masked_pairs": int(np.isfinite(d35m).sum()),
                 "KID_inception_x1e3": fmt(*ki[:3]),
                 "KID_dinov2_x1e3": fmt(*kd[:3]),
             })
@@ -261,7 +307,8 @@ def main():
             g = ref["groups"]
             for metric, x, y in [("classifier_acc_pct", ref["correct"] * 100, o["correct"] * 100),
                                  ("delta_passage_indep", ref["dind"], o["dind"]),
-                                 ("delta_passage_v35", ref["d35"], o["d35"])]:
+                                 ("delta_passage_v35", ref["d35"], o["d35"]),
+                                 ("delta_passage_v35_masked", ref["d35m"], o["d35m"])]:
                 diff = x - y
                 pt, lo, hi, vals = cluster_boot(lambda r: np.nanmean(diff[r]), g, args.B, rng)
                 p = 2 * min((vals <= 0).mean(), (vals >= 0).mean())
