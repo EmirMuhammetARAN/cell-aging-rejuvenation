@@ -54,6 +54,34 @@ Continuous passage-control diagnostics for **LDM v16 Stage 2**: Noise2Img Spearm
 
 ---
 
+## Fairness Protocol (identical across all four models)
+
+| Setting | CUT | CycleGAN | LDM v12 | LDM v16 |
+| :--- | :---: | :---: | :---: | :---: |
+| Train / val / test data | `processed_v5` | `processed_v5` | `processed_v5` | `processed_v5` (+ fibroblast Stage 1) |
+| Resolution | 512×512 | 512×512 | 512×512 | 512×512 |
+| Training seed / DataLoader workers | 2026 / 4 | 2026 / 4 | 2026 / 4 | 2026 / 4 |
+| Training precision | fp16 AMP | fp16 AMP | bf16 AMP | bf16 AMP |
+| Checkpoint selection | val sweep, same rule | val sweep, same rule | val sweep, same rule | val sweep, same rule |
+| Inference precision | FP32, no TF32, deterministic cuDNN | same | same | same |
+| SDEdit strength / CFG (aging, rejuv) | — | — | 0.75 / 4.0, 0.65 / 3.5 | 0.75 / 4.0, 0.65 / 3.5 |
+| DDIM steps | — | — | 100 | 100 |
+
+Selection rule (all models): `min(mean val FID)` among epochs with overall val accuracy ≥ 75% and both directions ≥ 60%.
+Architecture-specific hyper-parameters (learning rate, epochs, batch size, losses) follow each method's standard recipe and are
+not forced to be equal. Mixed-precision training is reported as-is.
+
+## Independent Evaluation & Statistics
+
+* **Independent PassageClock** (`src/training/classifier/train_passage_clock_indep_densenet.py`): DenseNet-121 trained on fibroblasts only
+  (held-out donor hFB13, no MSC data, never used to label or train any generator). PassageClock v3.5 produced LDM v16's pseudo-passage
+  labels, so v3.5-based ΔP for v16 is circular and reported only as a secondary metric.
+* **Image-level statistics** (`src/evaluation/image_level_stats_v5.py`): the 672 test crops come from 30 source images; all CIs and
+  paired tests use a cluster bootstrap over source images. Adds KID (Inception and DINOv2).
+* **Trajectory control** (`src/evaluation/trajectory_stats_v16.py`): v16 trajectories under dynamic (passage + strength ramp),
+  fixed-strength (passage only) and fixed-passage (strength only) control, scored by the independent clock.
+* **Fibroblast-prior ablation**: `python -u src/training/ldm/train_v16_stage2_msc.py --base_ckpt none --exp_name v16_stage2_msc_noprior`.
+
 ## Repository Structure
 
 ```text

@@ -5,7 +5,11 @@ Validation-Split Epoch Sweep for LDM v12 & LDM v16 Stage 2 MSC (processed_v5/val
 Evaluates saved training checkpoints on the untouched validation split (N = 346:
 217 young, 129 senescent) using identical Dual-Judge (ResNet-18 v2.5 + PassageClock
 v3.5) and Target Inception FID metrics as the GAN validation sweeps.
-Resumable per checkpoint; uses batch_size=8 + bf16 autocast + 100 DDIM steps.
+Resumable per checkpoint; FP32, batch_size=8, 100 DDIM steps, EMA weights for BOTH families,
+and the exact test-time endpoints (aging P14.5 / rejuvenation P3.5 for v16) so that
+validation selection uses the same protocol as the frozen test benchmark.
+Selection rule is identical to the GAN sweeps:
+  min(mean_fid) among epochs with overall_acc >= 75 and min(aging_acc, reju_acc) >= 60.
 """
 
 import argparse
@@ -72,7 +76,6 @@ def load_v12_ckpt(ckpt_path: Path, device: str) -> CellLDM:
         w = sd["class_embedding.weight"]
         sd["class_embedding.weight"] = torch.cat([w, torch.zeros(1, w.shape[1], device=w.device)], dim=0)
     model.unet.load_state_dict(sd)
-    model.ema_unet = None
     model.vae.enable_slicing()
     model.eval()
     del ckpt
@@ -120,7 +123,7 @@ def evaluate_checkpoint(
     metrics = {"model": family, "epoch": epoch, "ckpt": ckpt_path.name}
 
     for task, src_dir, files, cls_tgt, strength, cfg, v12_lbl, v16_p, ref_dir, in_p_mean in [
-        ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, 20.0, senes_dir, real_y_p),
+        ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, 14.5, senes_dir, real_y_p),
         ("reju", senes_dir, senes_files, 1, 0.65, 3.5, 0, 3.5, young_dir, real_s_p),
     ]:
         out_dir = tmp_root / task
@@ -140,7 +143,7 @@ def evaluate_checkpoint(
             with torch.inference_mode():
                 if family == "ldm_v12":
                     lbl = torch.full((b,), v12_lbl, dtype=torch.long, device=device)
-                    out_01 = model.translate(x_in, target_labels=lbl, strength=strength, num_steps=100, use_ema=False, guidance_scale=cfg)
+                    out_01 = model.translate(x_in, target_labels=lbl, strength=strength, num_steps=100, use_ema=True, guidance_scale=cfg)
                 else:
                     pt = torch.full((b,), v16_p, dtype=torch.float32, device=device)
                     ct = torch.full((b,), CELL_MSC, dtype=torch.long, device=device)
@@ -182,9 +185,20 @@ def evaluate_checkpoint(
     return metrics
 
 
+SELECTION_RULE = "min(mean_fid) among epochs with overall_acc >= 75.0 and min(aging_acc, reju_acc) >= 60.0"
+
+
+def select_best(records: list[dict], family: str):
+    ok = [r for r in records if r["model"] == family and r["overall_acc"] >= 75.0
+          and min(r["aging_acc"], r["reju_acc"]) >= 60.0]
+    return min(ok, key=lambda r: r["mean_fid"])["epoch"] if ok else None
+
+
 def save_results(out_dir: Path, records: list[dict], real_y_p: float, real_s_p: float):
     payload = {
         "split": "val",
+        "selection_rule": SELECTION_RULE,
+        "best_epoch": {fam: select_best(records, fam) for fam in ("ldm_v12", "ldm_v16")},
         "real_input_passages": {"young_mean_p": real_y_p, "senescent_mean_p": real_s_p},
         "results": sorted(records, key=lambda r: (r["model"], r["epoch"])),
     }
@@ -207,7 +221,7 @@ def main():
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    out_dir = BASE_DIR / "results" / "generated" / "ldm_val_sweep"
+    out_dir = BASE_DIR / "results" / "generated" / "ldm_val_sweep_matched"
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_root = out_dir / "_tmp_fid"
 
