@@ -12,7 +12,7 @@ far too small. This script therefore:
        - PassageClock v3.5 (ConvNeXt-S)                               -> CIRCULAR for LDM v16 (it made v16's labels)
        - PassageClock v3.5 on neutral-gray masked crops               -> same preprocessing as v16's label generation
        - Independent PassageClock (DenseNet-121, fibroblast-only)     -> independent of all generators
-       - InceptionV3 pool3 and DINOv2-S features                      -> KID
+       - InceptionV3 pool3 (KID) and DINOv2-S features (FD_DINOv2)
   2. Computes all summary metrics with a cluster bootstrap that resamples SOURCE IMAGES
      (not crops), B = 2000, giving honest 95% CIs.
   3. Compares models pairwise on the same crops with an image-level paired bootstrap.
@@ -143,7 +143,8 @@ class Scorers:
         for names, x in iter_batches(folder, files, with_names=True):
             xd = x.to(DEVICE)
             xn = (xd - IMNET_MEAN.to(DEVICE)) / IMNET_STD.to(DEVICE)
-            p_sen.append(F.softmax(self.cls(xn), dim=1)[:, 1].cpu().numpy())
+            # Classifier v2.5 was trained with ImageFolder: {"senescent": 0, "young": 1}
+            p_sen.append(F.softmax(self.cls(xn), dim=1)[:, 0].cpu().numpy())
             pas_v35.append(predict_passages(self.clock, x, device=DEVICE, meta=self.clock_meta))
             xm, ok = neutral_gray(x, names, masks)
             pm = predict_passages(self.clock, xm, device=DEVICE, meta=self.clock_meta)
@@ -176,6 +177,12 @@ def kid(fx, fy):
     return float(mmd * 1000.0)
 
 
+def frechet(fx, fy):
+    """Frechet distance between Gaussian fits (FD_DINOv2, Stein et al. 2023 when fed DINOv2 features)."""
+    from pytorch_fid.fid_score import calculate_frechet_distance
+    return float(calculate_frechet_distance(fx.mean(0), np.cov(fx, rowvar=False), fy.mean(0), np.cov(fy, rowvar=False)))
+
+
 def cluster_indices(groups):
     uniq = sorted(set(groups))
     idx = {g: np.where(np.asarray(groups) == g)[0] for g in uniq}
@@ -197,9 +204,21 @@ def cluster_boot(stat_fn, groups, B, rng):
 
 def to_md(df):
     cols = list(df.columns)
-    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    lines = ["| " + " | ".join(str(c) for c in cols) + " |", "|" + "---|" * len(cols)]
     lines += ["| " + " | ".join(str(v) for v in row) + " |" for row in df.itertuples(index=False)]
     return "\n".join(lines)
+
+
+def cluster_jackknife(stat_fn, groups):
+    """Leave-one-source-image-out jackknife 95% CI. Used for distribution metrics (KID, FD) because
+    bootstrap resampling WITH replacement duplicates crops, which biases these metrics upward."""
+    uniq, idx = cluster_indices(groups)
+    n = len(groups)
+    point = stat_fn(np.arange(n))
+    thetas = np.array([stat_fn(np.setdiff1d(np.arange(n), idx[u])) for u in uniq])
+    k = len(uniq)
+    se = np.sqrt((k - 1) / k * np.sum((thetas - thetas.mean()) ** 2))
+    return point, point - 1.96 * se, point + 1.96 * se, thetas
 
 
 def fmt(p, lo, hi, nd=2):
@@ -215,7 +234,7 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     rng = np.random.default_rng(0)
 
-    cache = os.path.join(OUT_DIR, f"per_crop_scores_seed{args.seed}.pkl")
+    cache = os.path.join(OUT_DIR, f"per_crop_scores_v2_seed{args.seed}.pkl")
     if os.path.exists(cache) and not args.rescore:
         store = pd.read_pickle(cache)
         if "passage_v35_masked" not in store["rows"] or (os.path.exists(INDEP_CLOCK) and store["rows"]["passage_indep"].isna().all()):
@@ -281,9 +300,8 @@ def main():
             b35 = cluster_boot(lambda r: d35[r].mean(), g, args.B, rng)
             bind = cluster_boot(lambda r: np.nanmean(dind[r]), g, args.B, rng)
             b35m = cluster_boot(lambda r: np.nanmean(d35m[r]), g, args.B, rng)
-            kb = max(200, args.B // 10)  # KID is costlier
-            ki = cluster_boot(lambda r: kid(fi[r], ri), g, kb, rng)
-            kd = cluster_boot(lambda r: kid(fd[r], rd), g, kb, rng)
+            ki = cluster_jackknife(lambda r: kid(fi[r], ri), g)
+            kd = cluster_jackknife(lambda r: frechet(fd[r], rd), g)
             per_model_boot[(model, cond)] = {"correct": correct, "d35": d35, "d35m": d35m, "dind": dind, "groups": g, "files": common}
             summary.append({
                 "model": model, "direction": cond, "n_crops": len(common), "n_source_images": len(set(g)),
@@ -293,7 +311,7 @@ def main():
                 "delta_passage_v35_masked (label-consistent)": fmt(*b35m[:3]),
                 "n_masked_pairs": int(np.isfinite(d35m).sum()),
                 "KID_inception_x1e3": fmt(*ki[:3]),
-                "KID_dinov2_x1e3": fmt(*kd[:3]),
+                "FD_dinov2": fmt(*kd[:3]),
             })
             print(f"  {model:9s} {cond:5s} acc={fmt(*a[:3], 1)} dP_indep={fmt(*bind[:3])} KIDinc={fmt(*ki[:3])}")
 
@@ -322,8 +340,8 @@ def main():
         f.write(to_md(pd.DataFrame(summary)) + "\n\n## Paired comparisons (same crops)\n\n")
         f.write(to_md(pd.DataFrame(paired)) + "\n")
     with open(os.path.join(OUT_DIR, "README_methods.json"), "w", encoding="utf-8") as f:
-        json.dump({"unit_of_resampling": "source image (field of view)", "B": args.B, "ci": "percentile 95%",
-                   "kid": "unbiased MMD^2, cubic polynomial kernel, x1000", "seed_folder": args.seed,
+        json.dump({"unit_of_resampling": "source image (field of view)", "B": args.B, "ci": "percentile 95% (cluster bootstrap) for acc/passage; leave-one-image-out jackknife for KID/FD",
+                   "kid": "unbiased MMD^2, cubic polynomial kernel, x1000 (Inception)", "fd_dinov2": "Frechet distance on DINOv2-S CLS features", "seed_folder": args.seed,
                    "independent_clock": INDEP_CLOCK}, f, indent=2)
     print(f"[OK] Wrote results to {OUT_DIR}")
 

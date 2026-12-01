@@ -50,7 +50,7 @@ def score(folder, files, cls, clk, clk_meta, ind, ind_meta):
     out = {"p_sen": [], "v35": [], "ind": []}
     for x in iter_batches(folder, files):
         xn = (x.to(DEVICE) - IMNET_MEAN.to(DEVICE)) / IMNET_STD.to(DEVICE)
-        out["p_sen"].append(F.softmax(cls(xn), dim=1)[:, 1].cpu().numpy())
+        out["p_sen"].append(F.softmax(cls(xn), dim=1)[:, 0].cpu().numpy())  # {"senescent": 0, "young": 1}
         out["v35"].append(predict_passages(clk, x, device=DEVICE, meta=clk_meta))
         out["ind"].append(predict_passages(ind, x, device=DEVICE, meta=ind_meta))
     return {k: np.concatenate(v) for k, v in out.items()}
