@@ -9,6 +9,9 @@ import sys
 import numpy as np
 import pandas as pd
 import torch
+
+# Fairness: all four models are evaluated in full FP32 (LDMs already run fp32 inference).
+GAN_INFERENCE_AMP = False
 from PIL import Image
 from pytorch_fid import fid_score
 from torchvision import transforms
@@ -82,8 +85,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.benchmark = False  # deterministic algorithm choice, matches LDM inference
+    torch.backends.cuda.matmul.allow_tf32 = False  # strict FP32, matches LDM inference
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     eval_young_dir = os.path.join(root_dir, "data", "processed_v5", args.split, "young")
@@ -176,7 +179,7 @@ def main():
                 img = transform_gen(Image.open(os.path.join(eval_young_dir, img_name)).convert("RGB"))
                 img = img.unsqueeze(0).to(device, memory_format=torch.channels_last)
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = aging_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(os.path.join(aging_dir, img_name))
@@ -185,7 +188,7 @@ def main():
                 img = transform_gen(Image.open(os.path.join(eval_senes_dir, img_name)).convert("RGB"))
                 img = img.unsqueeze(0).to(device, memory_format=torch.channels_last)
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = reju_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(os.path.join(reju_dir, img_name))

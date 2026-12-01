@@ -1,15 +1,15 @@
 # Label-Free Single-Cell MSC Aging & Rejuvenation Translation
 
-Codebase and experimental evaluation suite for bidirectional cellular aging and rejuvenation translation in bright-field mesenchymal stem cell (MSC) microscopy (`512×512`) under a strictly disjoint, zero-leakage plate-level benchmark (`data/processed_v5`).
+Codebase and experimental evaluation suite for bidirectional cellular aging and rejuvenation translation in bright-field mesenchymal stem cell (MSC) microscopy (`512×512`) under a strictly disjoint, zero-leakage source-image-level (field-of-view) benchmark (`data/processed_v5`).
 
 ---
 
 ## Key Contributions
 
-1. **Zero-Leakage Plate-Disjoint Benchmark (`data/processed_v5`):**
-   - `train`: `6,193` crops (`3,885` young / `2,308` senescent; `47` gold + `179` pseudo plates)
-   - `val`: `346` crops (`217` young / `129` senescent; `19` disjoint gold plates) — used exclusively for epoch/model selection
-   - `test`: `672` crops (`338` young / `334` senescent; `30` disjoint gold plates) — frozen held-out cohort with verified zero cross-split plate/MD5 overlap
+1. **Zero-Leakage Source-Image-Disjoint Benchmark (`data/processed_v5`):**
+   - `train`: `6,193` crops (`3,885` young / `2,308` senescent; `47` gold + `179` pseudo-labelled source images)
+   - `val`: `346` crops (`217` young / `129` senescent; `19` disjoint gold source images) — used exclusively for epoch/model selection
+   - `test`: `672` crops (`338` young / `334` senescent; `30` disjoint gold source images) — frozen held-out cohort with verified zero cross-split source-image/MD5 overlap
 2. **Four Generative Models Compared Fairly on Identical Splits & Hardware (RTX 4080):**
    - **CUT GAN** (Epoch 170 val-selected) — PatchNCE unpaired translation
    - **CycleGAN v2** (Epoch 10 val-selected) — cycle-consistent ResNet GAN

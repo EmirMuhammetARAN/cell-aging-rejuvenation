@@ -10,6 +10,9 @@ import sys
 import numpy as np
 import skimage.metrics
 import torch
+
+# Fairness: all four models are evaluated in full FP32 (LDMs already run fp32 inference).
+GAN_INFERENCE_AMP = False
 from PIL import Image
 from pytorch_fid import fid_score
 from torchvision import transforms
@@ -240,7 +243,7 @@ def run_cut_seed_sweep(
                     device, memory_format=torch.channels_last
                 )
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = aging_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(out_p)
@@ -252,7 +255,7 @@ def run_cut_seed_sweep(
                     device, memory_format=torch.channels_last
                 )
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = reju_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(out_p)
@@ -326,7 +329,7 @@ def run_cyclegan_seed_sweep(
                     device, memory_format=torch.channels_last
                 )
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_AB(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(out_p)
@@ -338,7 +341,7 @@ def run_cyclegan_seed_sweep(
                     device, memory_format=torch.channels_last
                 )
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda"):
+                    with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_BA(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
                 transforms.ToPILImage()(fake).save(out_p)
@@ -511,8 +514,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.benchmark = False  # deterministic algorithm choice, matches LDM inference
+    torch.backends.cuda.matmul.allow_tf32 = False  # strict FP32, matches LDM inference
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     cg_epoch, cg_ckpt, cg_src = resolve_epoch(

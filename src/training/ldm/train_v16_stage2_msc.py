@@ -206,7 +206,10 @@ def main():
     if not os.path.isabs(base_ckpt_path):
         base_ckpt_path = os.path.join(CKPT_DIR, base_ckpt_path)
 
-    if os.path.exists(base_ckpt_path):
+    if str(args.base_ckpt).lower() == 'none':
+        # Ablation: identical Stage 2 recipe but NO fibroblast Stage 1 prior (random UNet + conditioner init).
+        print("[ABLATION] --base_ckpt none -> training Stage 2 from random initialization (no fibroblast prior).", flush=True)
+    elif os.path.exists(base_ckpt_path):
         print(f"[*] Loading Stage 1 pre-trained weights from: {base_ckpt_path}", flush=True)
         ckpt_stage1 = torch.load(base_ckpt_path, map_location='cpu')
         model.load_state_dicts(ckpt_stage1)
