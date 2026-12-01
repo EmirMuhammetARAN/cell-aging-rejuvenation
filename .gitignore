@@ -127,3 +127,6 @@ archive/
 **/archive/
 scratch/
 colab_*.ipynb
+
+# External reference code (UNSB, MIT) - cloned on demand, not vendored
+third_party/
