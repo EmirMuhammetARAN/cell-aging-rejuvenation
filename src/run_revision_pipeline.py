@@ -43,6 +43,7 @@ STEPS = [
     ("trajectory_stats_v16", [PY, "-u", "src/evaluation/trajectory_stats_v16.py"]),
     ("ldm_val_sweep_matched", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"]),  # natively resumable
     ("check_ldm_epochs", check_ldm_epochs),
+    ("diagnose_v16_val", [PY, "-u", "src/evaluation/diagnose_v16_val.py"]),
     ("identity_control", [PY, "-u", "src/inference/identity_control_v5.py"]),
     ("mrcnn_cyclegan_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cyclegan", "--force"]),
     ("mrcnn_cut_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cut", "--force"]),
@@ -76,6 +77,8 @@ def main():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--only", nargs="+", help="run only these step names")
     ap.add_argument("--mark_done", nargs="+", help="mark steps as already completed (no execution)")
+    ap.add_argument("--include_ablation", action="store_true",
+                    help="also run the long no-prior ablation training (on hold until the v16 recipe is final)")
     args = ap.parse_args()
     os.makedirs(STATE, exist_ok=True)
 
@@ -92,6 +95,9 @@ def main():
     os.chdir(ROOT)
     for name, cmd in STEPS:
         if args.only and name not in args.only:
+            continue
+        if name.startswith("ablation") and not (args.include_ablation or (args.only and name in args.only)):
+            print(f"[hold] {name} (pass --include_ablation)")
             continue
         if os.path.exists(marker(name)):
             print(f"[skip] {name} (done)")
