@@ -123,8 +123,8 @@ def evaluate_checkpoint(
     metrics = {"model": family, "epoch": epoch, "ckpt": ckpt_path.name}
 
     for task, src_dir, files, cls_tgt, strength, cfg, v12_lbl, v16_p, ref_dir, in_p_mean in [
-        ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, 14.5, senes_dir, real_y_p),
-        ("reju", senes_dir, senes_files, 1, 0.65, 3.5, 0, 3.5, young_dir, real_s_p),
+        ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, V16_TARGETS["aging"], senes_dir, real_y_p),
+        ("reju", senes_dir, senes_files, 1, 0.65, 3.5, 0, V16_TARGETS["reju"], young_dir, real_s_p),
     ]:
         out_dir = tmp_root / task
         if out_dir.exists():
@@ -185,6 +185,8 @@ def evaluate_checkpoint(
     return metrics
 
 
+V16_TARGETS = {"aging": 14.5, "reju": 3.5}  # overridden by --v16_aging_p / --v16_rejuv_p
+
 SELECTION_RULE = "min(mean_fid) among epochs with overall_acc >= 75.0 and min(aging_acc, reju_acc) >= 60.0"
 
 
@@ -198,6 +200,7 @@ def save_results(out_dir: Path, records: list[dict], real_y_p: float, real_s_p: 
     payload = {
         "split": "val",
         "selection_rule": SELECTION_RULE,
+        "v16_target_passages": dict(V16_TARGETS),
         "best_epoch": {fam: select_best(records, fam) for fam in ("ldm_v12", "ldm_v16")},
         "real_input_passages": {"young_mean_p": real_y_p, "senescent_mean_p": real_s_p},
         "results": sorted(records, key=lambda r: (r["model"], r["epoch"])),
@@ -218,10 +221,15 @@ def main():
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--families", nargs="+", default=["ldm_v12", "ldm_v16"])
+    parser.add_argument("--v16_aging_p", type=float, default=14.5)
+    parser.add_argument("--v16_rejuv_p", type=float, default=3.5)
+    parser.add_argument("--out_name", default="ldm_val_sweep_matched")
     args = parser.parse_args()
+    V16_TARGETS.update(aging=args.v16_aging_p, reju=args.v16_rejuv_p)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    out_dir = BASE_DIR / "results" / "generated" / "ldm_val_sweep_matched"
+    out_dir = BASE_DIR / "results" / "generated" / args.out_name
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_root = out_dir / "_tmp_fid"
 
@@ -254,6 +262,7 @@ def main():
         ("ldm_v16", ep, BASE_DIR / "checkpoints" / "ldm" / ck) for ep, ck in V16_CHECKPOINTS
     ]
 
+    jobs = [j for j in jobs if j[0] in args.families]
     for idx, (family, ep, ckpt_path) in enumerate(jobs, 1):
         if (family, ep) in done_keys:
             print(f"[{idx}/{len(jobs)}] Skipping cached {family} Ep {ep}", flush=True)

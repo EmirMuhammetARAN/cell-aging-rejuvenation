@@ -107,6 +107,8 @@ def run_ldm(name, model, norm):
                                     guidance_scale=p["cfg"], use_ema=True)
             for f, im in zip(files[i:i + BS], y.float().cpu().clamp(0, 1)):
                 save_image(im, os.path.join(out, f))
+            del bx, y
+            torch.cuda.empty_cache()  # 512px crops: avoid WDDM VRAM spill to system RAM (does not change outputs)
         print(f"  [{name}] {tag}: {len(files)}")
 
 

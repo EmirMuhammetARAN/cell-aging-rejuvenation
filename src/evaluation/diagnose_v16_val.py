@@ -7,6 +7,7 @@ Classifier v2.5, the independent DenseNet clock, PassageClock v3.5 and KID (Ince
   v12_aging            : reference, benchmark params (strength 0.75, CFG 4.0)
   v16_aging_P{p}       : target passage sweep (14.5 = benchmark, 20, 30, 40) -> is the passage axis able to age at all?
   v16_aging_cfg{c}     : CFG sweep at P14.5 (2.0, 7.0)
+  v16ep60_aging_P{p}   : val-selected epoch 60 (vs benchmark epoch 150)
   stage1_aging_P{p}    : fibroblast-only Stage 1 model on MSC (no MSC fine-tuning) -> does the prior itself age MSCs?
   v12_rejuv / v16_rejuv: rejuvenation reference at benchmark params
 
@@ -39,7 +40,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 VAL = os.path.join(ROOT, "data", "processed_v5", "val")
 OUT = os.path.join(ROOT, "results", "diagnostics_v16_val")
 CK = os.path.join(ROOT, "checkpoints", "ldm")
-SEED, BS, DDIM = 2026, 8, 100
+SEED, BS, DDIM = 2026, 4, 100  # BS 4: 512px crops at BS 8 overflow 12 GB VRAM on Windows (WDDM spill)
 NORM = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5,) * 3, (0.5,) * 3)])
 
 
@@ -73,6 +74,9 @@ def run(tag, src_cls, fn):
         y = fn(bx)
         for f, im in zip(files[i:i + BS], y.float().cpu().clamp(0, 1)):
             save_image(im, os.path.join(out, f))
+        del bx, y
+        torch.cuda.empty_cache()
+    torch.cuda.empty_cache()  # 512px val crops: release cached blocks, otherwise WDDM spills VRAM to system RAM (~50x slower)
     print(f"[gen] {tag}", flush=True)
     return out
 
@@ -99,6 +103,13 @@ def main():
         jobs.append((t, "aging", "young", run(t, "young", v16_tr(v16, 14.5, 0.75, c))))
     jobs.append(("v16_rejuv", "rejuv", "senescent", run("v16_rejuv", "senescent", v16_tr(v16, 3.5, 0.65, 3.5))))
     del v16; torch.cuda.empty_cache()
+
+    # epoch 60 = checkpoint selected by the shared val rule (min mean FID); does under-aging get worse with training?
+    v60 = load_v16("checkpoint_v16_stage2_msc_epoch_60.pt")
+    for p in (14.5, 30.0):
+        t = f"v16ep60_aging_P{p:g}"
+        jobs.append((t, "aging", "young", run(t, "young", v16_tr(v60, p, 0.75, 4.0))))
+    del v60; torch.cuda.empty_cache()
 
     st1 = load_v16("best_model_v16_fibroblast_passage.pt")
     for p in (14.5, 30.0):
