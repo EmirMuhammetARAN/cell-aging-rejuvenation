@@ -206,10 +206,10 @@ def evaluate_model(model_key: str, base_dir: str, results_dir: str, layercam, tr
         ),
         "ldm_v16": (
             os.path.join(
-                base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5"
+                base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory", "gen_step5"
             ),
             os.path.join(
-                base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5"
+                base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory", "gen_step5"
             ),
         ),
     }

@@ -22,31 +22,52 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(ROOT, "results", "pipeline_state")
 PY = sys.executable
 MRCNN_PY = os.path.join(ROOT, "venv_mrcnn", "Scripts", "python.exe")
-EXPECTED_LDM_EPOCHS = {"ldm_v12": 300, "ldm_v16": 150}  # checkpoints used by the frozen test benchmark
+sys.path.insert(0, ROOT)
+from src import benchmark_config as BC  # noqa: E402
 
 
-def check_ldm_epochs():
-    p = os.path.join(ROOT, "results", "generated", "ldm_val_sweep_matched", "ldm_val_sweep_metrics.json")
-    best = json.load(open(p, encoding="utf-8"))["best_epoch"]
-    print(f"    selected by val rule: {best} | test benchmark uses: {EXPECTED_LDM_EPOCHS}")
-    if best != EXPECTED_LDM_EPOCHS:
-        print("    [STOP] Val rule selects different LDM epochs -> regenerate 5-seed LDM test outputs for those "
-              "epochs before continuing (see README, Fairness Protocol).")
+def check_ldm_selection():
+    """The frozen test benchmark must use exactly what the val rule selected (src/benchmark_config.py)."""
+    gen = os.path.join(ROOT, "results", "generated")
+    v12 = json.load(open(os.path.join(gen, "ldm_val_sweep_matched", "ldm_val_sweep_metrics.json"), encoding="utf-8"))
+    tgt = json.load(open(os.path.join(gen, "v16_target_val_sweep", "v16_target_sweep_best_model_v16_stage2_msc.json"),
+                         encoding="utf-8"))
+    v16 = json.load(open(os.path.join(gen, "ldm_val_sweep_v16_target_selected", "ldm_val_sweep_metrics.json"),
+                         encoding="utf-8"))
+    sel = {"v12_epoch": v12["best_epoch"]["ldm_v12"], "v16_aging_p": tgt["best_target_passage"]["aging"],
+           "v16_rejuv_p": tgt["best_target_passage"]["rejuv"], "v16_epoch": v16["best_epoch"]["ldm_v16"]}
+    cfg = {"v12_epoch": BC.V12_EPOCH, "v16_aging_p": BC.V16_AGING_P, "v16_rejuv_p": BC.V16_REJUV_P,
+           "v16_epoch": BC.V16_EPOCH}
+    print(f"    val-selected: {sel}")
+    print(f"    benchmark_config: {cfg}")
+    if sel != cfg:
+        print("    [STOP] benchmark_config.py does not match the val selection -> update it, then regenerate LDM outputs.")
         return False
     return True
 
+
+V16_SEL = ["--families", "ldm_v16", "--v16_aging_p", str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
+           "--out_name", "ldm_val_sweep_v16_target_selected"]
+LDM5 = "src/inference/ldm/eval_v12_v16_5seed_paired.py"
 
 STEPS = [
     ("cut_val_sweep_fp32", [PY, "-u", "src/inference/cut/sweep_epochs.py", "--split", "val", "--force"]),
     ("cyclegan_val_sweep_fp32", [PY, "-u", "src/inference/cyclegan/sweep_epochs_v2.py", "--split", "val", "--force"]),
     ("gan_5seed_test_fp32", [PY, "-u", "src/inference/seed_sweep_gans.py", "--models", "auto", "--force_regen"]),
-    ("trajectory_stats_v16", [PY, "-u", "src/evaluation/trajectory_stats_v16.py"]),
     ("ldm_val_sweep_matched", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"]),  # natively resumable
-    ("check_ldm_epochs", check_ldm_epochs),
     ("diagnose_v16_val", [PY, "-u", "src/evaluation/diagnose_v16_val.py"]),
+    ("v16_target_select_val", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py"]),
+    ("v16_epoch_select_val", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"] + V16_SEL),
+    ("check_ldm_selection", check_ldm_selection),
+    ("ldm_5seed_test_v12", [PY, "-u", LDM5, "--phase", "v12"]),  # regenerates when ckpt sha differs
+    ("ldm_5seed_test_v16", [PY, "-u", LDM5, "--phase", "v16"]),  # resumable per seed/direction
+    ("ldm_traj_controls_v16", [PY, "-u", LDM5, "--phase", "ablation"]),
+    ("trajectory_stats_v16", [PY, "-u", "src/evaluation/trajectory_stats_v16.py"]),
     ("identity_control", [PY, "-u", "src/inference/identity_control_v5.py"]),
     ("mrcnn_cyclegan_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cyclegan", "--force"]),
     ("mrcnn_cut_fp32", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "cut", "--force"]),
+    ("mrcnn_ldm_v12", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "ldm_v12", "--force"]),
+    ("mrcnn_ldm_v16", [MRCNN_PY, "-u", "src/evaluation/mrcnn_mask_extractor.py", "--target", "ldm_v16", "--force"]),
     ("table4_3", [PY, "-u", "src/inference/eval_table4_3.py", "--split", "test"]),
     ("shield1", [PY, "-u", "src/evaluation/shield1_morphometry.py", "--mode", "all"]),
     ("shield2", [PY, "-u", "src/evaluation/shield2_texture.py"]),

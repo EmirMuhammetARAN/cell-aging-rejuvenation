@@ -57,7 +57,7 @@ IMNET_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
 def model_dirs(seed):
     g = os.path.join(ROOT, "results", "generated")
-    v16 = os.path.join(ROOT, "results", "v16_stage2_evaluation", f"epoch_150_clean_seed{seed}")
+    v16 = os.path.join(ROOT, "results", "v16_stage2_evaluation", f"selected_seed{seed}")
     return {
         "CUT": {"aging": os.path.join(g, "cut_seed_sweep", f"seed_{seed}", "aging"),
                 "rejuv": os.path.join(g, "cut_seed_sweep", f"seed_{seed}", "rejuv")},

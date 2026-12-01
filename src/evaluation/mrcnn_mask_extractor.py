@@ -195,13 +195,13 @@ def get_target_specs(base_dir: str, scratch_dir: str):
         "ldm_v16": [
             (
                 os.path.join(
-                    base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5"
+                    base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory", "gen_step5"
                 ),
                 os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_aging.npy"),
             ),
             (
                 os.path.join(
-                    base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5"
+                    base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory", "gen_step5"
                 ),
                 os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_rejuv.npy"),
             ),

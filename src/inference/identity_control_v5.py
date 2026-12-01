@@ -10,7 +10,7 @@ with exactly the same inference parameters as the benchmark:
 
   CUT / CycleGAN : aging_G / G_AB and reju_G / G_BA (same checkpoints as the benchmark)
   LDM v12        : SDEdit, target label senescent (aging) / young (rejuv), strength+CFG as benchmark
-  LDM v16        : SDEdit, target passage P14.5 (aging) / P3.5 (rejuv), strength+CFG as benchmark
+  LDM v16        : SDEdit, val-selected target passages (src/benchmark_config.py), strength+CFG as benchmark
 
 The passage shift measured on these outputs (independent clock, masked/unmasked v3.5) is the
 "regeneration bias" to compare against the benchmark translation shift. Outputs:
@@ -52,8 +52,10 @@ torch.backends.cuda.matmul.allow_tf32 = False
 SEED = 2026
 BS = 8
 DDIM = 100
-AGING = dict(strength=0.75, cfg=4.0, v12_label=1, v16_p=14.5)
-REJUV = dict(strength=0.65, cfg=3.5, v12_label=0, v16_p=3.5)
+from src.benchmark_config import V12_CKPT, V16_CKPT, V16_AGING_P, V16_REJUV_P
+
+AGING = dict(strength=0.75, cfg=4.0, v12_label=1, v16_p=V16_AGING_P)
+REJUV = dict(strength=0.65, cfg=3.5, v12_label=0, v16_p=V16_REJUV_P)
 OUT_BASE = os.path.join(ROOT, "results", "generated", "identity_control")
 CK = os.path.join(ROOT, "checkpoints")
 
@@ -132,7 +134,7 @@ def generate():
     del m, ck
 
     v12 = CellLDM(num_classes=2).to(DEVICE)
-    ck = torch.load(os.path.join(CK, "ldm", "checkpoint_v12_v5_data_lpips_last.pt"), map_location="cpu")
+    ck = torch.load(V12_CKPT, map_location="cpu")
     sd = ck["ema_unet_state_dict"] if "ema_unet_state_dict" in ck else ck["unet_state_dict"]
     w = sd["class_embedding.weight"]
     if w.shape[0] == 2:
@@ -144,7 +146,7 @@ def generate():
     torch.cuda.empty_cache()
 
     v16 = CellLDM_v16().to(DEVICE)
-    v16.load_state_dicts(torch.load(os.path.join(CK, "ldm", "best_model_v16_stage2_msc.pt"), map_location="cpu"))
+    v16.load_state_dicts(torch.load(V16_CKPT, map_location="cpu"))
     v16.eval()
     run_ldm("LDM_v16", v16, norm)
     del v16

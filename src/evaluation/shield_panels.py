@@ -45,11 +45,11 @@ def _load_mask_dict(path: str) -> dict:
 
 
 y_in_dir = os.path.join(base_dir, "data", "processed_v5", "test", "young")
-ag_v16_dir = os.path.join(base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5")
+ag_v16_dir = os.path.join(base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory", "gen_step5")
 cg_ag_dir = os.path.join(base_dir, "results", "generated", "cyclegan_seed_sweep", "seed_2026", "aging")
 
 s_in_dir = os.path.join(base_dir, "data", "processed_v5", "test", "senescent")
-re_v16_dir = os.path.join(base_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5")
+re_v16_dir = os.path.join(base_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory", "gen_step5")
 cg_re_dir = os.path.join(base_dir, "results", "generated", "cyclegan_seed_sweep", "seed_2026", "rejuv")
 
 gt_aging = _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_aging.npy"))

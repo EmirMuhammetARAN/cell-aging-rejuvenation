@@ -163,7 +163,7 @@ def build_steps(mode: str, ckpt_state: dict):
                     "--seed",
                     "2026",
                     "--out_dir",
-                    os.path.join("results", "v16_stage2_evaluation", "epoch_150_clean_seed2026"),
+                    os.path.join("results", "v16_stage2_evaluation", "selected_seed2026"),
                 ],
                 None,
             ))

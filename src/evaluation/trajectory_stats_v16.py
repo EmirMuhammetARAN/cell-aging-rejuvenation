@@ -38,9 +38,9 @@ from src.evaluation.image_level_stats_v5 import (
 )
 
 MODES = {
-    "dynamic": "epoch_150_clean_seed{seed}",
-    "fixed_strength": "ablation_seed{seed}_fixed_strength_cfg",
-    "fixed_passage": "ablation_seed{seed}_fixed_passage",
+    "dynamic": "selected_seed{seed}",
+    "fixed_strength": "selected_ablation_seed{seed}_fixed_strength_cfg",
+    "fixed_passage": "selected_ablation_seed{seed}_fixed_passage",
 }
 DIRS = {"aging": ("aging_trajectory", "young"), "rejuv": ("rejuvenation_trajectory", "senescent")}
 

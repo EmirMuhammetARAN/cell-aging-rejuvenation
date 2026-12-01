@@ -401,8 +401,8 @@ def select_qualitative_cells():
     morph_path = BASE_DIR / "results" / "morphological_validation" / "full_test_morphometrics.csv"
     morph = {(r["task"].lower(), r["filename"]): r for r in csv.DictReader(morph_path.open(encoding="utf-8"))}
 
-    ag_csv = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / "aging_trajectory" / "aging_trajectory_per_sample.csv"
-    rj_csv = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / "rejuvenation_trajectory" / "rejuvenation_trajectory_per_sample.csv"
+    ag_csv = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / "aging_trajectory" / "aging_trajectory_per_sample.csv"
+    rj_csv = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / "rejuvenation_trajectory" / "rejuvenation_trajectory_per_sample.csv"
 
     ag_traj = {r["filename"]: r for r in csv.DictReader(ag_csv.open(encoding="utf-8"))}
     rj_traj = {r["filename"]: r for r in csv.DictReader(rj_csv.open(encoding="utf-8"))}
@@ -498,7 +498,7 @@ def make_figure_4_8():
                 f"Area: {float(morph['ldm_v12_area']) / 1000:.1f}k ({((float(morph['ldm_v12_area']) - in_area) / in_area * 100):+.0f}%)",
             ),
             (
-                BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / v16_sub / "gen_step5" / fname,
+                BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / v16_sub / "gen_step5" / fname,
                 f"Area: {float(morph['ldm_v16_area']) / 1000:.1f}k ({((float(morph['ldm_v16_area']) - in_area) / in_area * 100):+.0f}%)",
             ),
         ]
@@ -579,7 +579,7 @@ def make_figure_4_8():
         # Columns 1..5: gen_step1 .. gen_step5
         for step_i in range(1, 6):
             ax = fig.add_subplot(gsB[r_idx, step_i])
-            img_p = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / v16_sub / f"gen_step{step_i}" / fname
+            img_p = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / v16_sub / f"gen_step{step_i}" / fname
             ax.imshow(Image.open(img_p).convert("RGB"))
             ax.set_xticks([])
             ax.set_yticks([])

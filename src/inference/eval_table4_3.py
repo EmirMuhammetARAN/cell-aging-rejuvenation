@@ -27,10 +27,10 @@ IMG_EXTS = (".jpg", ".jpeg", ".png")
 
 def resolve_v16_paths():
     traj_aging = os.path.join(
-        root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5"
+        root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory", "gen_step5"
     )
     traj_rejuv = os.path.join(
-        root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5"
+        root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory", "gen_step5"
     )
     if os.path.isdir(traj_aging) and os.path.isdir(traj_rejuv):
         return traj_aging, traj_rejuv

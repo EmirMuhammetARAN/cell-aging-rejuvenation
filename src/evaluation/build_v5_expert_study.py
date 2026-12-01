@@ -526,8 +526,8 @@ def main():
 
     v12_ag_dir = os.path.join(root_dir, "results", "generated", "seed_sweep", "seed_2026", "aging")
     v12_rj_dir = os.path.join(root_dir, "results", "generated", "seed_sweep", "seed_2026", "rejuv")
-    v16_ag_root = os.path.join(root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory")
-    v16_rj_root = os.path.join(root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory")
+    v16_ag_root = os.path.join(root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory")
+    v16_rj_root = os.path.join(root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory")
 
     # 1. Calibration references from val/ (strictly disjoint from test/)
     val_y_areas = load_mask_areas(os.path.join(root_dir, "scratch", "mrcnn_masks_val_young.npy"))

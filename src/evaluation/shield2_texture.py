@@ -190,10 +190,10 @@ def main():
         },
         "ldm_v16": {
             "aging": os.path.join(
-                root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "aging_trajectory", "gen_step5"
+                root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "aging_trajectory", "gen_step5"
             ),
             "rejuvenation": os.path.join(
-                root_dir, "results", "v16_stage2_evaluation", "epoch_150_clean_seed2026", "rejuvenation_trajectory", "gen_step5"
+                root_dir, "results", "v16_stage2_evaluation", "selected_seed2026", "rejuvenation_trajectory", "gen_step5"
             ),
             "masks_aging": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_aging.npy")),
             "masks_rejuvenation": _load_mask_dict(os.path.join(scratch_dir, "mrcnn_masks_v5_ldm_v16_rejuv.npy")),

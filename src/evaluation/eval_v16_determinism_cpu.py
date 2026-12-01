@@ -75,7 +75,7 @@ def load_v16_seed_predictions(seed: int, task: str, conf_col: str) -> dict[str, 
         BASE_DIR
         / "results"
         / "v16_stage2_evaluation"
-        / f"epoch_150_clean_seed{seed}"
+        / f"selected_seed{seed}"
         / f"{task}_trajectory"
         / f"{task}_trajectory_per_sample.csv"
     )
@@ -171,10 +171,10 @@ def main():
     if len(young_files) != 338 or len(senes_files) != 334:
         raise RuntimeError(f"Unexpected cohort sizes: young={len(young_files)}, senes={len(senes_files)}")
 
-    v16_aging_42 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed42" / "aging_trajectory" / "gen_step5"
-    v16_aging_9999 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed9999" / "aging_trajectory" / "gen_step5"
-    v16_reju_42 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed42" / "rejuvenation_trajectory" / "gen_step5"
-    v16_reju_9999 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed9999" / "rejuvenation_trajectory" / "gen_step5"
+    v16_aging_42 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed42" / "aging_trajectory" / "gen_step5"
+    v16_aging_9999 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed9999" / "aging_trajectory" / "gen_step5"
+    v16_reju_42 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed42" / "rejuvenation_trajectory" / "gen_step5"
+    v16_reju_9999 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed9999" / "rejuvenation_trajectory" / "gen_step5"
 
     l1_a, mean_l1_a, linf_a, ssim_a = compute_cross_seed_determinism(young_files, v16_aging_42, v16_aging_9999)
     l1_r, mean_l1_r, linf_r, ssim_r = compute_cross_seed_determinism(senes_files, v16_reju_42, v16_reju_9999)

@@ -84,8 +84,7 @@ REJUV_CFG = 3.5
 
 TEST_YOUNG = os.path.join(root_dir, 'data', 'processed_v5', 'test', 'young')
 TEST_SENES = os.path.join(root_dir, 'data', 'processed_v5', 'test', 'senescent')
-V12_CKPT_PATH = os.path.join(root_dir, 'checkpoints', 'ldm', 'checkpoint_v12_v5_data_lpips_last.pt')
-V16_CKPT_PATH = os.path.join(root_dir, 'checkpoints', 'ldm', 'best_model_v16_stage2_msc.pt')
+from src.benchmark_config import V12_CKPT as V12_CKPT_PATH, V16_CKPT as V16_CKPT_PATH, V16_AGING_P, V16_REJUV_P  # val-selected
 CLASSIFIER_CKPT = os.path.join(root_dir, 'checkpoints', 'classifier', 'classifier_v2_5_resnet.pth')
 
 
@@ -304,19 +303,19 @@ def make_v16_args(seed, out_dir, progressive=True, fixed_passage_control=False):
         match_v12_cohort=False,
         n_steps=5,
         delta_step=1.0,
-        min_passage=3.5,
-        max_passage=14.5,
+        min_passage=V16_REJUV_P,
+        max_passage=V16_AGING_P,
         skip_generation=False
     )
 
 
 def generate_v16_all_seeds():
     print("\n" + "=" * 80)
-    print(" PHASE 2B: LDM v16 STAGE 2 (EPOCH 150 CLEAN) 5-SEED PAIRED EVALUATION ")
+    print(" PHASE 2B: LDM v16 STAGE 2 (VAL-SELECTED, src/benchmark_config.py) 5-SEED PAIRED EVALUATION ")
     print("=" * 80, flush=True)
 
     for seed in SEEDS:
-        out_dir = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{seed}')
+        out_dir = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'selected_seed{seed}')
         args = make_v16_args(seed=seed, out_dir=out_dir, progressive=True, fixed_passage_control=False)
         for d in ['rejuvenation', 'aging']:
             dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
@@ -346,8 +345,8 @@ def evaluate_5seed_master_table():
         for s in SEEDS
     )
     has_v16 = all(
-        os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{s}', 'rejuvenation_trajectory', 'gen_step5'))
-        and os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{s}', 'aging_trajectory', 'gen_step5'))
+        os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'selected_seed{s}', 'rejuvenation_trajectory', 'gen_step5'))
+        and os.path.isdir(os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'selected_seed{s}', 'aging_trajectory', 'gen_step5'))
         for s in SEEDS
     )
 
@@ -448,7 +447,7 @@ def evaluate_5seed_master_table():
             msg_parts.append(f"V12 Rejuv FID={v12_r_fidy:.2f} (Acc={v12_r_acc:.1f}%, dP={v12_r_p - real_s_mean_p:+.2f}) | V12 Aging FID={v12_a_fids:.2f} (Acc={v12_a_acc:.1f}%, dP={v12_a_p - real_y_mean_p:+.2f})")
 
         if has_v16:
-            v16_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'epoch_150_clean_seed{seed}')
+            v16_base = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'selected_seed{seed}')
             v16_rejuv_s5 = os.path.join(v16_base, 'rejuvenation_trajectory', 'gen_step5')
             v16_aging_s5 = os.path.join(v16_base, 'aging_trajectory', 'gen_step5')
 
@@ -531,7 +530,7 @@ def run_phase3_ablations():
     print("=" * 80, flush=True)
 
     # Control 1: Fixed Strength/CFG (--no_progressive), varying target passage P (20% -> 100%)
-    out_ctrl1 = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'ablation_seed2026_fixed_strength_cfg')
+    out_ctrl1 = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'selected_ablation_seed2026_fixed_strength_cfg')
     args_ctrl1 = make_v16_args(seed=2026, out_dir=out_ctrl1, progressive=False, fixed_passage_control=False)
     for d in ['rejuvenation', 'aging']:
         dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
@@ -545,7 +544,7 @@ def run_phase3_ablations():
         run_trajectory(d, args_ctrl1)
 
     # Control 2: Fixed Target Passage (--fixed_passage_control), progressive Strength/CFG (0.35/2.0 -> endpoint)
-    out_ctrl2 = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'ablation_seed2026_fixed_passage')
+    out_ctrl2 = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', 'selected_ablation_seed2026_fixed_passage')
     args_ctrl2 = make_v16_args(seed=2026, out_dir=out_ctrl2, progressive=True, fixed_passage_control=True)
     for d in ['rejuvenation', 'aging']:
         dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'

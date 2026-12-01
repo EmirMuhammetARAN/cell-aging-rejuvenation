@@ -90,8 +90,8 @@ class ArrowSpec:
 def build_diagram_spec():
     fib_img = BASE_DIR / "deneme" / "processed_tiles" / "images" / "tile_img0000_hFB1-m_P10_r0_c0.jpg"
     msc_in = BASE_DIR / "data" / "processed_v5" / "test" / "young" / "senescent_MSCs_10005_13.jpg"
-    msc_t3 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / "aging_trajectory" / "gen_step3" / "senescent_MSCs_10005_13.jpg"
-    msc_t5 = BASE_DIR / "results" / "v16_stage2_evaluation" / "epoch_150_clean_seed2026" / "aging_trajectory" / "gen_step5" / "senescent_MSCs_10005_13.jpg"
+    msc_t3 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / "aging_trajectory" / "gen_step3" / "senescent_MSCs_10005_13.jpg"
+    msc_t5 = BASE_DIR / "results" / "v16_stage2_evaluation" / "selected_seed2026" / "aging_trajectory" / "gen_step5" / "senescent_MSCs_10005_13.jpg"
 
     for p in (fib_img, msc_in, msc_t3, msc_t5):
         if not p.exists():
