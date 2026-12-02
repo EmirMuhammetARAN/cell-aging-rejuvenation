@@ -24,6 +24,28 @@ from torchvision.transforms import functional as TF
 CELL_FIBROBLAST = 0
 CELL_MSC = 1
 
+# Stage 2 MSC label schemes: (p_min, p_median, p_max) of the rank-calibrated passage labels per MSC class.
+#   legacy        : young P2.0-8.5 (med 3.5), senescent P8.5-20.0 (med 14.5) -- hand-set ranges used by the
+#                   original v16 run. The senescent range lies in the fibroblast data's INTERMEDIATE phase.
+#   phase_aligned : young unchanged; senescent mapped onto the fibroblast data's own SENESCENT phase
+#                   (metadata.csv age_group == 'senescent': min / median / max tile passage = P20 / P29 / P42).
+#                   Only the senescent range changes, so the comparison with 'legacy' isolates one variable.
+LABEL_SCHEMES = ('legacy', 'phase_aligned')
+_YOUNG_ANCHORS = (2.0, 3.5, 8.5)
+
+
+def msc_label_anchors(root_dir, scheme='legacy'):
+    """{class_idx: (p_min, p_med, p_max)} for MSC young (0) and senescent (1) under `scheme`."""
+    if scheme == 'legacy':
+        return {0: _YOUNG_ANCHORS, 1: (8.5, 14.5, 20.0)}
+    if scheme == 'phase_aligned':
+        meta = pd.read_csv(os.path.join(root_dir, 'deneme', 'processed_tiles', 'metadata.csv'))
+        sen = meta.loc[meta['age_group'] == 'senescent', 'passage'].astype(float)
+        if sen.empty:
+            raise ValueError("no fibroblast tiles with age_group == 'senescent' in metadata.csv")
+        return {0: _YOUNG_ANCHORS, 1: (float(sen.min()), float(sen.median()), float(sen.max()))}
+    raise ValueError(f"label_scheme must be one of {LABEL_SCHEMES}, got {scheme!r}")
+
 
 class FibroblastPassageDataset(Dataset):
     def __init__(self, root_dir, split='train', val_donor='hFB14',
@@ -92,13 +114,17 @@ class MSCPassageDataset(Dataset):
       the continuous intra-class biological age ordering predicted by the continuous passage clock:
         * Young MSCs (class 0):     mapped monotonically to P[2.0, 8.5]  (Median P3.5)
         * Senescent MSCs (class 1): mapped monotonically to P[8.5, 20.0] (Median P14.5)
+      (these are the 'legacy' ranges; label_scheme='phase_aligned' maps senescent MSCs to P[20, 42], median P29,
+       the fibroblast data's own senescent phase -- see msc_label_anchors)
       Validation/test passages are calibrated strictly via monotonic interpolation from the 'train' split quantiles.
     - Returns (image [-1, 1] RGB, passage float, cell_type=1 [MSC])
     """
     def __init__(self, root_dir, split='train', data_version='processed_v5',
-                 augment=None, passage_jitter=0.20, calibrate_classes=True):
+                 augment=None, passage_jitter=0.20, calibrate_classes=True, label_scheme='legacy'):
         if split not in ('train', 'val', 'test'):
             raise ValueError(f"split must be 'train', 'val', or 'test', got {split}")
+        self.label_scheme = label_scheme
+        self.anchors = msc_label_anchors(root_dir, label_scheme)
         self.root_dir = root_dir
         self.split = split
         self.is_train = (split == 'train')
@@ -182,10 +208,7 @@ class MSCPassageDataset(Dataset):
             tr_cls = np.array([r[3] for r in train_pool], dtype=np.int64)
 
             cal_passages = np.copy(raw_passages)
-            for cls_idx, (p_min, p_med, p_max) in [
-                (0, (2.0, 3.5, 8.5)),
-                (1, (8.5, 14.5, 20.0)),
-            ]:
+            for cls_idx, (p_min, p_med, p_max) in sorted(self.anchors.items()):
                 mask_target = (class_labels == cls_idx)
                 mask_tr = (tr_cls == cls_idx)
                 if not np.any(mask_target) or mask_tr.sum() <= 1:
@@ -215,7 +238,7 @@ class MSCPassageDataset(Dataset):
 
         y_p = self.passages[self.class_labels == 0]
         s_p = self.passages[self.class_labels == 1]
-        print(f"[MSCPassageDataset] {split}: {len(self.samples)} images | "
+        print(f"[MSCPassageDataset] {split} ({label_scheme}): {len(self.samples)} images | "
               f"Young(n={len(y_p)}): P{y_p.min():.1f}-{y_p.max():.1f} (med {np.median(y_p):.1f}) | "
               f"Senescent(n={len(s_p)}): P{s_p.min():.1f}-{s_p.max():.1f} (med {np.median(s_p):.1f})")
 

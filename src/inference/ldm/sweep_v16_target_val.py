@@ -32,28 +32,47 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import src.evaluation.diagnose_v16_val as dg
+from models.ldm.dataset_v16 import LABEL_SCHEMES, msc_label_anchors
 from models.ldm.model_v16 import CELL_MSC
 from src.evaluation.image_level_stats_v5 import Scorers, to_md, DEVICE
 from src.evaluation import selection_1se as S1
 
 OUT = os.path.join(ROOT, "results", "generated", "v16_target_val_sweep")
-AGING_GRID = (14.5, 15.5, 16.5, 17.5, 18.5, 20.0)
-REJUV_GRID = (2.0, 3.5, 5.0, 6.5)
+AGING_GRID = (14.5, 15.5, 16.5, 17.5, 18.5, 20.0)  # legacy labels: senescent P8.5-20.0, median 14.5
+REJUV_GRID = (2.0, 3.5, 5.0, 6.5)  # young labels P2.0-8.5, median 3.5 (identical in every label scheme)
 RULE = S1.rule_text("target")
+
+
+def target_grids(scheme):
+    """Target grids derived from a label scheme's ranges alone (fixed before any val result is seen).
+
+    Aging: the legacy grid's relative positions between the senescent-label median and maximum, mapped onto the
+    scheme's senescent range (legacy -> 14.5..20.0 unchanged; phase_aligned -> 29.0, 31.4, 33.7, 36.1, 38.5, 42.0).
+    Rejuvenation: unchanged, because young labels are the same in every scheme."""
+    a, leg = msc_label_anchors(ROOT, scheme), msc_label_anchors(ROOT, "legacy")
+    assert a[0] == leg[0], "young label ranges differ between schemes -> define a rejuvenation grid first"
+    (_, m0, x0), (_, m1, x1) = leg[1], a[1]
+    return tuple(round(m1 + (p - m0) / (x0 - m0) * (x1 - m1), 1) for p in AGING_GRID), REJUV_GRID
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="best_model_v16_stage2_msc.pt")
+    ap.add_argument("--label_scheme", default="legacy", choices=LABEL_SCHEMES,
+                    help="label scheme the checkpoint was trained with; sets the target grid")
+    ap.add_argument("--no_sensitivity", action="store_true",
+                    help="pilot runs: do not write into the paper's selection_sensitivity.json")
     args = ap.parse_args()
+    aging_grid, rejuv_grid = target_grids(args.label_scheme)
+    print(f"[grid] {args.label_scheme}: aging {aging_grid} | rejuv {rejuv_grid}", flush=True)
     tag = os.path.splitext(args.ckpt)[0]
     dg.OUT = os.path.join(OUT, tag)  # reuse diagnose_v16_val.run() (same seed / batch / FP32 settings)
     os.makedirs(dg.OUT, exist_ok=True)
 
     model = dg.load_v16(args.ckpt)
     jobs = []
-    for direction, grid, src, s, c in [("aging", AGING_GRID, "young", 0.75, 4.0),
-                                       ("rejuv", REJUV_GRID, "senescent", 0.65, 3.5)]:
+    for direction, grid, src, s, c in [("aging", aging_grid, "young", 0.75, 4.0),
+                                       ("rejuv", rejuv_grid, "senescent", 0.65, 3.5)]:
         for p in grid:
             t = f"{direction}_P{p:g}"
             fn = lambda x, p=p, s=s, c=c: model.translate(x, target_passage=p, cell_type=CELL_MSC, strength=s,
@@ -79,9 +98,11 @@ def main():
                      "dP_v35(report only)": round(float(np.mean(s["passage_v35"] - r["passage_v35"])), 2)})
         print(rows[-1], flush=True)
     best, picks = S1.target_selection(rows, lambda r: os.path.join(dg.OUT, f"{r['direction']}_P{r['target_P']:g}"))
-    S1.write_sensitivity("v16 target passage", picks)
+    if not args.no_sensitivity:
+        S1.write_sensitivity("v16 target passage", picks)
     df = pd.DataFrame(rows)
-    res = {"split": "val", "ckpt": args.ckpt, "selection_rule": RULE, "best_target_passage": best,
+    res = {"split": "val", "ckpt": args.ckpt, "label_scheme": args.label_scheme,
+           "grids": {"aging": aging_grid, "rejuv": rejuv_grid}, "selection_rule": RULE, "best_target_passage": best,
            "best_target_passage_0se": {k: v["k0"] for k, v in picks.items()},
            "best_target_passage_2se": {k: v["k2"] for k, v in picks.items()}, "results": rows}
     json.dump(res, open(os.path.join(OUT, f"v16_target_sweep_{tag}.json"), "w"), indent=2)

@@ -15,8 +15,10 @@ import ctypes
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(ROOT, "results", "pipeline_state")
@@ -78,6 +80,52 @@ def check_ldm_selection():
     return sel == cfg and os.path.exists(BC.V12_CKPT) and os.path.exists(BC.V16_CKPT)
 
 
+V16_TRAIN = "src/training/ldm/train_v16_stage2_msc.py"
+V16_PHASE = ["--label_scheme", "phase_aligned", "--exp_name", "v16_stage2_msc_phase"]
+VRAM_LIMIT_GB = 10.0  # 12 GB card; above ~10 GB Windows (WDDM) spills to system RAM and jobs slow down 30-50x
+
+
+def _run_logged(name, cmd):
+    with open(os.path.join(STATE, f"{name}.log"), "a", encoding="utf-8") as lf:
+        return subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode == 0
+
+
+def v16_phase_vram_gate():
+    """Measure before the long pilot: 4 Stage 2 training micro-batches at batch 4 (512 px) + one val pass + the
+    visual sweep, alone on the GPU. Peak = max(torch peak reserved, nvidia-smi whole-card use polled every second)."""
+    name = "v16_phase_pilot_vram_gate"
+    cmd = [PY, "-u", V16_TRAIN, "--smoke", "4"] + V16_PHASE[:2]
+    log = os.path.join(STATE, f"{name}.log")
+    smi_peak = 0.0
+    with open(log, "a", encoding="utf-8") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+        while proc.poll() is None:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True).stdout.split()
+            if q:
+                smi_peak = max(smi_peak, float(q[0]) / 1024)
+            time.sleep(1)
+    out = open(log, encoding="utf-8", errors="replace").read()
+    torch_peak = max([float(x) for x in re.findall(r"\[SMOKE\].*?peak reserved ([0-9.]+) GB", out)] or [float("nan")])
+    ok = proc.returncode == 0 and torch_peak <= VRAM_LIMIT_GB and smi_peak <= VRAM_LIMIT_GB
+    rec = {"torch_peak_reserved_gb": torch_peak, "nvidia_smi_peak_gb": round(smi_peak, 2), "limit_gb": VRAM_LIMIT_GB,
+           "returncode": proc.returncode, "ok": ok, "time": datetime.datetime.now().isoformat()}
+    json.dump(rec, open(os.path.join(STATE, f"{name}.json"), "w"), indent=2)
+    print(f"    VRAM gate: {rec}")
+    return ok
+
+
+def v16_phase_resume_if_adopted():
+    """Pre-registered decision (src/evaluation/v16_label_pilot_decision.py): if the phase-aligned labels are adopted,
+    continue the SAME pilot run to epoch 150 (same cosine schedule). Otherwise keep the legacy labels; nothing to run."""
+    d = json.load(open(os.path.join(ROOT, "results", "v16_label_pilot", "decision.json"), encoding="utf-8"))
+    print(f"    criteria {d['criteria']} -> adopt phase_aligned: {d['adopt_phase_aligned']}")
+    if not d["adopt_phase_aligned"]:
+        print("    legacy labels stay; release the ablation (delete results/pipeline_state/ablation_noprior_train.hold).")
+        return True
+    return _run_logged("v16_phase_resume_150", [PY, "-u", V16_TRAIN] + V16_PHASE)
+
+
 V16_SEL = ["--families", "ldm_v16", "--v16_aging_p", str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
            "--out_name", "ldm_val_sweep_v16_target_selected"]
 LDM5 = "src/inference/ldm/eval_v12_v16_5seed_paired.py"
@@ -117,6 +165,19 @@ STEPS = [
                                "--save_path", os.path.join(ROOT, "checkpoints", "classifier",
                                                            "classifier_v2_5_resnet_goldonly.pth")]),
     ("judge_gold_only_eval", [PY, "-u", "src/evaluation/judge_gold_only_check.py", "--seed", "2026"]),
+    # ---- B: label-scheme pilot (PROJE_GUNLUGU 12.10). Senescent MSC labels P8.5-20 (fibroblast intermediate phase)
+    # vs P20-42 (fibroblast senescent phase); same recipe, compared at epoch 45 on VAL with a pre-registered rule.
+    ("v16_phase_pilot_vram_gate", v16_phase_vram_gate),
+    ("v16_phase_pilot_train", [PY, "-u", V16_TRAIN] + V16_PHASE + ["--stop_after_epoch", "45"]),  # resumable
+    ("v16_phase_pilot_targets_legacy", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py", "--ckpt",
+                                        "checkpoint_v16_stage2_msc_epoch_45.pt", "--label_scheme", "legacy",
+                                        "--no_sensitivity"]),
+    ("v16_phase_pilot_targets_phase", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py", "--ckpt",
+                                       "checkpoint_v16_stage2_msc_phase_epoch_45.pt", "--label_scheme",
+                                       "phase_aligned", "--no_sensitivity"]),
+    ("v16_phase_pilot_decide", [PY, "-u", "src/evaluation/v16_label_pilot_decision.py"]),
+    ("v16_phase_resume_if_adopted", v16_phase_resume_if_adopted),  # ~23 h only if adopted
+    # on hold (.hold file) until the B decision: the no-prior ablation must use the final label scheme
     ("ablation_noprior_train", [PY, "-u", "src/training/ldm/train_v16_stage2_msc.py",
                                 "--base_ckpt", "none", "--exp_name", "v16_stage2_msc_noprior"]),  # resumes from last ckpt
 ]

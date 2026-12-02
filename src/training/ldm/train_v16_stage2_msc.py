@@ -2,8 +2,11 @@
 LDM v16 - Stage 2: MSC Fine-Tuning with Continuous Pseudo-Passages
 ===================================================================
   - Base Model:   checkpoints/ldm/best_model_v16_fibroblast_passage.pt (Stage 1 pre-trained)
-  - Data:         MSC train crops (data/processed_v5/train) conditioned on continuous pseudo-passages
-                  computed via the Stage-1 continuous passage clock on the Picard lifespan scale.
+  - Data:         MSC train crops (data/processed_v5/train) conditioned on continuous pseudo-passages:
+                  class-conditional rank calibration. The masked v3.5 passage clock only orders cells WITHIN
+                  each expert/pseudo class; the passage ranges per class are fixed by --label_scheme
+                  (models/ldm/dataset_v16.py: msc_label_anchors; 'legacy' = senescent P8.5-20,
+                  'phase_aligned' = senescent P20-42 = fibroblast senescent phase; young P2-8.5 in both).
   - Conditioning: cell_type = 1 (MSC), continuous pseudo-passage (sinusoidal + MLP)
   - Validation:   Held-out MSC val crops (data/processed_v5/val) evaluated on EMA weights.
   - Optimization: AdamW, peak LR (5e-5 -> 1e-6 cosine decay), warmup 2 epochs, bf16 autocast, EMA.
@@ -15,6 +18,9 @@ LDM v16 - Stage 2: MSC Fine-Tuning with Continuous Pseudo-Passages
 Usage:
     python src/training/ldm/train_v16_stage2_msc.py                 # full run (auto-resumes or warm-restarts)
     python src/training/ldm/train_v16_stage2_msc.py --smoke 20      # sanity / pipeline test
+    # label-scheme pilot: same 150-epoch schedule, stop after epoch 45; re-run without --stop_after_epoch to finish
+    python src/training/ldm/train_v16_stage2_msc.py --label_scheme phase_aligned --exp_name v16_stage2_msc_phase \
+        --stop_after_epoch 45
 """
 
 import argparse
@@ -52,7 +58,7 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 from models.ldm.model_v16 import CellLDM_v16
-from models.ldm.dataset_v16 import MSCPassageDataset, CELL_MSC
+from models.ldm.dataset_v16 import LABEL_SCHEMES, MSCPassageDataset, CELL_MSC
 
 torch.backends.cudnn.benchmark = True
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -60,6 +66,12 @@ torch.backends.cudnn.allow_tf32 = True
 torch.set_float32_matmul_precision('medium')
 
 MSC_SWEEP_PASSAGES = [3.5, 6.0, 8.5, 12.0, 15.0, 18.0]
+# Visual sweeps only (no selection uses them). Same number of targets per scheme -> same RNG consumption.
+SWEEP_TARGETS = {
+    'legacy': {'noise': MSC_SWEEP_PASSAGES, 'aging': [6.0, 8.5, 12.0, 15.0, 18.0], 'rejuv': [15.0, 12.0, 8.5, 6.0, 3.5]},
+    'phase_aligned': {'noise': [3.5, 6.0, 8.5, 20.0, 29.0, 42.0], 'aging': [6.0, 8.5, 20.0, 29.0, 42.0],
+                      'rejuv': [29.0, 20.0, 8.5, 6.0, 3.5]},
+}
 
 
 def parse_args():
@@ -90,6 +102,12 @@ def parse_args():
     p.add_argument('--seed', type=int, default=2026)
     p.add_argument('--smoke', type=int, default=0,
                    help='run only N micro-batches + one val pass + one sweep, then exit')
+    p.add_argument('--label_scheme', default='legacy', choices=LABEL_SCHEMES,
+                   help="MSC passage label ranges (models/ldm/dataset_v16.py: msc_label_anchors). 'legacy' = original "
+                        "run; 'phase_aligned' = senescent MSCs on the fibroblast senescent phase P20-42")
+    p.add_argument('--stop_after_epoch', type=int, default=0,
+                   help='pilot: stop cleanly after saving this epoch (keep --epochs, so a later resume continues the '
+                        'same cosine schedule instead of warm-restarting). 0 = off')
     return p.parse_args()
 
 
@@ -121,19 +139,20 @@ def run_validation(model, val_loader, device, amp_dtype):
 @torch.no_grad()
 def save_sweep(model, val_ds, results_dir, tag, device):
     """Generates noise->image MSC sweep and SDEdit Aging & Rejuvenation sweeps on real test MSC crops."""
+    tg = SWEEP_TARGETS[getattr(val_ds, 'label_scheme', 'legacy')]
     # 1. Noise -> Image sweep with cell_type = 1 (MSC)
     g = torch.Generator(device=device).manual_seed(42)
-    noise = torch.randn(1, 4, 64, 64, device=device, generator=g).repeat(len(MSC_SWEEP_PASSAGES), 1, 1, 1)
-    ct_msc = torch.full((len(MSC_SWEEP_PASSAGES),), CELL_MSC, dtype=torch.long, device=device)
-    imgs = model.sample(MSC_SWEEP_PASSAGES, cell_type=ct_msc, noise=noise, guidance_scale=3.5, num_steps=50)
-    save_image(imgs.cpu(), os.path.join(results_dir, f'{tag}_msc_noise2img.png'), nrow=len(MSC_SWEEP_PASSAGES))
+    noise = torch.randn(1, 4, 64, 64, device=device, generator=g).repeat(len(tg['noise']), 1, 1, 1)
+    ct_msc = torch.full((len(tg['noise']),), CELL_MSC, dtype=torch.long, device=device)
+    imgs = model.sample(tg['noise'], cell_type=ct_msc, noise=noise, guidance_scale=3.5, num_steps=50)
+    save_image(imgs.cpu(), os.path.join(results_dir, f'{tag}_msc_noise2img.png'), nrow=len(tg['noise']))
 
     # 2. SDEdit Aging: Real Young MSC -> translated to older passages
     young_idx = int(np.argmin(val_ds.passages))
     real_y = val_ds[young_idx][0].unsqueeze(0).to(device)
     real_y_vis = (real_y.clamp(-1, 1) + 1) / 2
     rows_aging = [real_y_vis.cpu()]
-    aging_targets = [6.0, 8.5, 12.0, 15.0, 18.0]
+    aging_targets = tg['aging']
     for tp in aging_targets:
         out = model.translate(real_y, tp, cell_type=CELL_MSC, strength=0.65, guidance_scale=3.5, num_steps=50)
         rows_aging.append(out.cpu())
@@ -144,7 +163,7 @@ def save_sweep(model, val_ds, results_dir, tag, device):
     real_s = val_ds[senes_idx][0].unsqueeze(0).to(device)
     real_s_vis = (real_s.clamp(-1, 1) + 1) / 2
     rows_rejuv = [real_s_vis.cpu()]
-    rejuv_targets = [15.0, 12.0, 8.5, 6.0, 3.5]
+    rejuv_targets = tg['rejuv']
     for tp in rejuv_targets:
         out = model.translate(real_s, tp, cell_type=CELL_MSC, strength=0.65, guidance_scale=3.5, num_steps=50)
         rows_rejuv.append(out.cpu())
@@ -170,8 +189,8 @@ def main():
     os.makedirs(CKPT_DIR, exist_ok=True)
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    train_ds = MSCPassageDataset(root_dir, 'train')
-    val_ds = MSCPassageDataset(root_dir, 'val')
+    train_ds = MSCPassageDataset(root_dir, 'train', label_scheme=args.label_scheme)
+    val_ds = MSCPassageDataset(root_dir, 'val', label_scheme=args.label_scheme)
     val_subset = torch.utils.data.Subset(val_ds, list(range(0, len(val_ds), args.val_stride)))
 
     train_loader = DataLoader(
@@ -236,6 +255,10 @@ def main():
     if os.path.exists(last_path) and not smoke:
         print(f"[*] Resuming Stage 2 from {last_path}")
         ckpt = torch.load(last_path, map_location='cpu')
+        ck_scheme = ckpt.get('label_scheme', 'legacy')  # checkpoints written before label schemes existed = legacy
+        if ck_scheme != args.label_scheme:
+            sys.exit(f"[STOP] {last_path} was trained with label_scheme={ck_scheme!r}, "
+                     f"but --label_scheme={args.label_scheme!r}. Use a different --exp_name.")
         model.load_state_dicts(ckpt)
         optimizer.load_state_dict(ckpt['optimizer_state_dict'])
         start_epoch = ckpt['epoch']
@@ -301,10 +324,18 @@ def main():
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 model.update_ema()
+        print(f"[SMOKE] train peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GB | "
+              f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GB", flush=True)
         val_res = run_validation(model, val_loader, DEVICE, amp_dtype)
         print(f"    smoke val: {val_res}")
+        print(f"[SMOKE] after val: peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GB", flush=True)
         save_sweep(model, val_ds, RESULTS_DIR, 'smoke', DEVICE)
+        print(f"[SMOKE] after sweep: peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GB", flush=True)
         print(f"[*] Smoke test successful! Visual sweeps saved to {RESULTS_DIR}")
+        return
+
+    if args.stop_after_epoch and start_epoch >= args.stop_after_epoch:
+        print(f"[PILOT STOP] already at epoch {start_epoch} >= --stop_after_epoch {args.stop_after_epoch}; nothing to do.")
         return
 
     # Initial validation before training
@@ -403,6 +434,7 @@ def main():
             'best_val_loss': best_val,
             'phase_start_epoch': phase_start_epoch,
             'phase_target_epochs': phase_target_epochs,
+            'label_scheme': args.label_scheme,
             'optimizer_state_dict': optimizer.state_dict(),
             'scheduler_state_dict': scheduler.state_dict(),
             **model.state_dicts(),
@@ -410,6 +442,10 @@ def main():
         torch.save(state, last_path)
         if epoch % args.save_interval == 0:
             torch.save(state, os.path.join(CKPT_DIR, f'checkpoint_{exp}_epoch_{epoch:02d}.pt'))
+        if args.stop_after_epoch and epoch >= args.stop_after_epoch:
+            print(f"\n[PILOT STOP] epoch {epoch} saved; stopping as requested (--stop_after_epoch "
+                  f"{args.stop_after_epoch}). Re-run without it to continue the same schedule to {args.epochs}.")
+            return
 
     print(f"\n{'='*78}\n   LDM v16 STAGE 2 COMPLETED! Best Val Loss: {best_val:.5f}\n   Checkpoints: {CKPT_DIR}\n{'='*78}\n")
 
