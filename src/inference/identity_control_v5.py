@@ -138,6 +138,7 @@ def generate():
     if w.shape[0] == 2:
         sd["class_embedding.weight"] = torch.cat([w, torch.zeros(1, w.shape[1])], dim=0)
     v12.unet.load_state_dict(sd)
+    v12.vae.enable_slicing()  # decode one image at a time, as in the benchmark (512px batch-8 decode spills 12 GB VRAM)
     v12.eval()
     run_ldm("LDM_v12", v12, norm)
     del v12, ck
@@ -145,6 +146,7 @@ def generate():
 
     v16 = CellLDM_v16().to(DEVICE)
     v16.load_state_dicts(torch.load(V16_CKPT, map_location="cpu"))
+    v16.vae.enable_slicing()  # same as the benchmark trajectories (avoids WDDM VRAM spill)
     v16.eval()
     run_ldm("LDM_v16", v16, norm)
     del v16
