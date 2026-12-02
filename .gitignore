@@ -130,3 +130,9 @@ colab_*.ipynb
 
 # External reference code (UNSB, MIT) - cloned on demand, not vendored
 third_party/
+
+# personal / contact data, never commit
+private/
+
+# personal project diary (Turkish notes), never commit
+PROJE_GUNLUGU.txt

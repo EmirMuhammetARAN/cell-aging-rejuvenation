@@ -60,11 +60,9 @@ OUT_BASE = os.path.join(ROOT, "results", "generated", "identity_control")
 CK = os.path.join(ROOT, "checkpoints")
 
 
-def best_epoch(path, default):
-    try:
-        return int(json.load(open(path, encoding="utf-8"))["best_epoch"])
-    except Exception:
-        return default
+def best_epoch(path):
+    """Val-selected (1-SE) epoch from the sweep JSON; fails loudly instead of guessing."""
+    return int(json.load(open(path, encoding="utf-8"))["best_epoch"])
 
 
 def set_seed(s):
@@ -118,14 +116,14 @@ def generate():
     norm = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5,) * 3, (0.5,) * 3)])
     gen = os.path.join(ROOT, "results", "generated")
 
-    cut_ep = best_epoch(os.path.join(gen, "cut_sweep", "cut_sweep_metrics.json"), 200)
+    cut_ep = best_epoch(os.path.join(gen, "cut_sweep", "cut_sweep_metrics.json"))
     ck = torch.load(os.path.join(CK, "cut", f"cut_epoch_{cut_ep}.pth"), map_location=DEVICE)
     ga, gr = CUTGenerator(num_residual_blocks=9), CUTGenerator(num_residual_blocks=9)
     ga.load_state_dict(ck["aging_G"]); gr.load_state_dict(ck["reju_G"])
     run_gan("CUT", ga.to(DEVICE).eval(), gr.to(DEVICE).eval(), norm)
     del ga, gr, ck
 
-    cg_ep = best_epoch(os.path.join(gen, "cyclegan_v2_sweep", "cyclegan_v2_val_sweep_metrics.json"), 10)
+    cg_ep = best_epoch(os.path.join(gen, "cyclegan_v2_sweep", "cyclegan_v2_val_sweep_metrics.json"))
     m = CycleGANModel(GeneratorResNet, Discriminator, DEVICE, use_lpips=False)
     ck = torch.load(os.path.join(CK, "cyclegan", f"cyclegan_v2_epoch_{cg_ep}.pth"), map_location=DEVICE)
     m.load_state_dict(ck["model_state"] if isinstance(ck, dict) and "model_state" in ck else ck)

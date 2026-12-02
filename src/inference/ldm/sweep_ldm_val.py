@@ -6,10 +6,11 @@ Evaluates saved training checkpoints on the untouched validation split (N = 346:
 217 young, 129 senescent) using identical Dual-Judge (ResNet-18 v2.5 + PassageClock
 v3.5) and Target Inception FID metrics as the GAN validation sweeps.
 Resumable per checkpoint; FP32, batch_size=8, 100 DDIM steps, EMA weights for BOTH families,
-and the exact test-time endpoints (aging P14.5 / rejuvenation P3.5 for v16) so that
-validation selection uses the same protocol as the frozen test benchmark.
-Selection rule is identical to the GAN sweeps:
-  min(mean_fid) among epochs with overall_acc >= 75 and min(aging_acc, reju_acc) >= 60.
+and the v16 target passages given on the command line (val-selected, src/benchmark_config.py).
+Generated images are KEPT under <out>/images/<family>_epoch_<ep>/{aging,reju} because the
+selection needs their Inception features for the jackknife SE.
+Selection rule is the shared 1-SE rule of src/evaluation/selection_1se.py (identical for all four
+models); the old min-FID choice is stored as best_epoch_0se for the sensitivity table.
 """
 
 import argparse
@@ -40,6 +41,7 @@ from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
 from models.ldm.model_lpips import CellLDM
 from models.ldm.model_v16 import CELL_MSC, CellLDM_v16
+from src.evaluation import selection_1se as S1
 
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
@@ -126,7 +128,7 @@ def evaluate_checkpoint(
         ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, V16_TARGETS["aging"], senes_dir, real_y_p),
         ("reju", senes_dir, senes_files, 1, 0.65, 3.5, 0, V16_TARGETS["reju"], young_dir, real_s_p),
     ]:
-        out_dir = tmp_root / task
+        out_dir = tmp_root / f"{family}_epoch_{epoch}" / task
         if out_dir.exists():
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -163,8 +165,8 @@ def evaluate_checkpoint(
             p_batch = predict_passages(clock_model, out_f32.cpu(), device=device, bs=48, meta=clock_meta)
             passages.extend(p_batch.tolist())
 
-        fid_val = float(fid_score.calculate_fid_given_paths([str(out_dir), str(ref_dir)], batch_size=32, device=device, dims=2048))
-        shutil.rmtree(out_dir, ignore_errors=True)
+        fid_val = float(fid_score.calculate_fid_given_paths([str(out_dir), str(ref_dir)], batch_size=32, device=device,
+                                                            dims=2048, num_workers=0))
 
         acc = (correct / len(files)) * 100.0
         mean_p = float(np.mean(passages))
@@ -187,10 +189,7 @@ def evaluate_checkpoint(
 
 V16_TARGETS = {"aging": 14.5, "reju": 3.5}  # overridden by --v16_aging_p / --v16_rejuv_p
 
-SELECTION_RULE = "min(mean_fid) among epochs with overall_acc >= 75.0 and min(aging_acc, reju_acc) >= 60.0"
-
-
-def select_best(records: list[dict], family: str):
+def select_best_0se(records: list[dict], family: str):
     ok = [r for r in records if r["model"] == family and r["overall_acc"] >= 75.0
           and min(r["aging_acc"], r["reju_acc"]) >= 60.0]
     return min(ok, key=lambda r: r["mean_fid"])["epoch"] if ok else None
@@ -199,9 +198,10 @@ def select_best(records: list[dict], family: str):
 def save_results(out_dir: Path, records: list[dict], real_y_p: float, real_s_p: float):
     payload = {
         "split": "val",
-        "selection_rule": SELECTION_RULE,
+        "selection_rule": S1.rule_text("epoch"),
         "v16_target_passages": dict(V16_TARGETS),
-        "best_epoch": {fam: select_best(records, fam) for fam in ("ldm_v12", "ldm_v16")},
+        "best_epoch": {fam: None for fam in ("ldm_v12", "ldm_v16")},  # filled by the 1-SE step at the end
+        "best_epoch_0se": {fam: select_best_0se(records, fam) for fam in ("ldm_v12", "ldm_v16")},
         "real_input_passages": {"young_mean_p": real_y_p, "senescent_mean_p": real_s_p},
         "results": sorted(records, key=lambda r: (r["model"], r["epoch"])),
     }
@@ -231,7 +231,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     out_dir = BASE_DIR / "results" / "generated" / args.out_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_root = out_dir / "_tmp_fid"
+    tmp_root = out_dir / "images"
 
     young_dir = BASE_DIR / "data" / "processed_v5" / "val" / "young"
     senes_dir = BASE_DIR / "data" / "processed_v5" / "val" / "senescent"
@@ -286,7 +286,8 @@ def main():
             flush=True,
         )
 
-    shutil.rmtree(tmp_root, ignore_errors=True)
+    for fam in args.families:
+        S1.reselect_ldm(str(json_path), fam)
     print("\n[FINISHED] LDM validation epoch sweep complete!")
 
 

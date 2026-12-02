@@ -26,8 +26,28 @@ sys.path.insert(0, ROOT)
 from src import benchmark_config as BC  # noqa: E402
 
 
+def _freeze_epochs(v12_epoch, v12_ckpt, v16_epoch, v16_ckpt):
+    """Write the val-selected LDM epochs/checkpoints into src/benchmark_config.py (git diff shows the change)."""
+    import importlib
+    import re
+    path = os.path.join(ROOT, "src", "benchmark_config.py")
+    s = open(path, encoding="utf-8").read()
+    for pat, new in [(r"^V12_EPOCH = .*$", f"V12_EPOCH = {int(v12_epoch)}"),
+                     (r"^V12_CKPT = .*$", f'V12_CKPT = os.path.join(_CK, "{v12_ckpt}")'),
+                     (r"^V16_EPOCH = .*$", f"V16_EPOCH = {int(v16_epoch)}"),
+                     (r"^V16_CKPT = .*$", f'V16_CKPT = os.path.join(_CK, "{v16_ckpt}")')]:
+        s, n = re.subn(pat, new, s, count=1, flags=re.M)
+        assert n == 1, pat
+    open(path, "w", encoding="utf-8").write(s)
+    importlib.reload(BC)
+
+
 def check_ldm_selection():
-    """The frozen test benchmark must use exactly what the val rule selected (src/benchmark_config.py)."""
+    """Freeze the val-selected (1-SE) LDM epochs into src/benchmark_config.py and verify the v16 targets.
+
+    The v16 target passages feed the v16 epoch sweep itself, so a target mismatch stops the run (that sweep
+    must be redone). Epochs are written into benchmark_config.py automatically, then everything is re-checked.
+    """
     gen = os.path.join(ROOT, "results", "generated")
     v12 = json.load(open(os.path.join(gen, "ldm_val_sweep_matched", "ldm_val_sweep_metrics.json"), encoding="utf-8"))
     tgt = json.load(open(os.path.join(gen, "v16_target_val_sweep", "v16_target_sweep_best_model_v16_stage2_msc.json"),
@@ -36,14 +56,26 @@ def check_ldm_selection():
                          encoding="utf-8"))
     sel = {"v12_epoch": v12["best_epoch"]["ldm_v12"], "v16_aging_p": tgt["best_target_passage"]["aging"],
            "v16_rejuv_p": tgt["best_target_passage"]["rejuv"], "v16_epoch": v16["best_epoch"]["ldm_v16"]}
+    swept = v16.get("v16_target_passages", {})
+    print(f"    val-selected: {sel} | v16 epoch sweep ran at {swept}")
+    if None in sel.values():
+        print("    [STOP] a selection is missing (no admissible candidate?) -> inspect the sweep JSONs.")
+        return False
+    if (sel["v16_aging_p"], sel["v16_rejuv_p"]) != (BC.V16_AGING_P, BC.V16_REJUV_P) or \
+            (swept.get("aging"), swept.get("reju")) != (BC.V16_AGING_P, BC.V16_REJUV_P):
+        print("    [STOP] v16 target passages differ between target selection, epoch sweep and benchmark_config.py"
+              " -> set the targets in benchmark_config.py and redo v16_epoch_select_val.")
+        return False
+    if (sel["v12_epoch"], sel["v16_epoch"]) != (BC.V12_EPOCH, BC.V16_EPOCH):
+        ck = lambda d, fam, ep: next(r["ckpt"] for r in d["results"] if r["model"] == fam and int(r["epoch"]) == int(ep))
+        _freeze_epochs(sel["v12_epoch"], ck(v12, "ldm_v12", sel["v12_epoch"]),
+                       sel["v16_epoch"], ck(v16, "ldm_v16", sel["v16_epoch"]))
+        print(f"    [freeze] benchmark_config.py updated: v12 epoch {BC.V12_EPOCH} ({os.path.basename(BC.V12_CKPT)}), "
+              f"v16 epoch {BC.V16_EPOCH} ({os.path.basename(BC.V16_CKPT)})")
     cfg = {"v12_epoch": BC.V12_EPOCH, "v16_aging_p": BC.V16_AGING_P, "v16_rejuv_p": BC.V16_REJUV_P,
            "v16_epoch": BC.V16_EPOCH}
-    print(f"    val-selected: {sel}")
     print(f"    benchmark_config: {cfg}")
-    if sel != cfg:
-        print("    [STOP] benchmark_config.py does not match the val selection -> update it, then regenerate LDM outputs.")
-        return False
-    return True
+    return sel == cfg and os.path.exists(BC.V12_CKPT) and os.path.exists(BC.V16_CKPT)
 
 
 V16_SEL = ["--families", "ldm_v16", "--v16_aging_p", str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
@@ -53,10 +85,13 @@ LDM5 = "src/inference/ldm/eval_v12_v16_5seed_paired.py"
 STEPS = [
     ("cut_val_sweep_fp32", [PY, "-u", "src/inference/cut/sweep_epochs.py", "--split", "val", "--force"]),
     ("cyclegan_val_sweep_fp32", [PY, "-u", "src/inference/cyclegan/sweep_epochs_v2.py", "--split", "val", "--force"]),
+    ("cut_select_1se", [PY, "-u", "-m", "src.evaluation.selection_1se", "cut"]),
+    ("cyclegan_select_1se", [PY, "-u", "-m", "src.evaluation.selection_1se", "cyclegan"]),
     ("gan_5seed_test_fp32", [PY, "-u", "src/inference/seed_sweep_gans.py", "--models", "auto", "--force_regen"]),
-    ("ldm_val_sweep_matched", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"]),  # natively resumable
+    ("ldm_val_sweep_matched", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py", "--families", "ldm_v12"]),  # resumable
     ("diagnose_v16_val", [PY, "-u", "src/evaluation/diagnose_v16_val.py"]),
     ("v16_target_select_val", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py"]),
+    ("v16_target_select_1se", [PY, "-u", "-m", "src.evaluation.selection_1se", "v16_target"]),
     ("v16_epoch_select_val", [PY, "-u", "src/inference/ldm/sweep_ldm_val.py"] + V16_SEL),
     ("check_ldm_selection", check_ldm_selection),
     ("ldm_5seed_test_v12", [PY, "-u", LDM5, "--phase", "v12"]),  # regenerates when ckpt sha differs

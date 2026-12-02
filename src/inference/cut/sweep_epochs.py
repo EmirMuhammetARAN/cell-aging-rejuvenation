@@ -243,12 +243,25 @@ def main():
             f"Reju: ACC={acc_r:5.2f}% FID={fid_r:5.2f} dP={reju_delta_p:+5.2f} | Overall ACC={overall_acc:5.2f}%"
         )
 
-    best_rec, selection_rule = select_best_epoch(results)
+    picks, best_rec = {}, None
+    if args.split == "val":  # shared 1-SE rule (src/evaluation/selection_1se.py), identical for all four models
+        from src.evaluation import selection_1se as S1
+        best_epoch, picks = S1.epoch_selection(
+            results, lambda r: (os.path.join(output_base, f"epoch_{r['epoch']}", "aging"),
+                                os.path.join(output_base, f"epoch_{r['epoch']}", "rejuvenation")), "cut_sweep")
+        S1.write_sensitivity("cut_sweep", picks)
+        selection_rule = S1.rule_text("epoch")
+        best_rec = next((r for r in results if r["epoch"] == best_epoch), None)
+    if best_rec is None:
+        best_rec, selection_rule = select_best_epoch(results)
+        selection_rule += " (NOT the paper rule: the 1-SE selection runs on the val split only)"
     best_epoch = best_rec["epoch"]
 
     payload = {
         "split": args.split,
         "best_epoch": best_epoch,
+        "best_epoch_0se": picks.get("k0"),
+        "best_epoch_2se": picks.get("k2"),
         "selection_rule": selection_rule,
         "real_input_passages": {
             "young_mean_p": real_young_mean_p,
