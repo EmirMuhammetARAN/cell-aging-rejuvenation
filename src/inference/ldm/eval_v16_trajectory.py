@@ -295,6 +295,9 @@ def run_trajectory(direction, args):
         model.load_state_dicts(ckpt_meta)
         del ckpt_meta
         model.eval()
+        # Same as the v12 generator: decode one image at a time. 512px batch-8 decoding otherwise
+        # exceeds 12 GB VRAM and Windows spills to system RAM (~30x slower batches).
+        model.vae.enable_slicing()
 
         use_bf16 = (args.precision == 'bf16' and dev == 'cuda')
         if args.precision == 'fp32':
