@@ -16,8 +16,8 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CK = os.path.join(ROOT, "checkpoints", "ldm")
 
-V12_EPOCH = 275
-V12_CKPT = os.path.join(_CK, "checkpoint_v12_v5_data_lpips_epoch_25.pt")
+V12_EPOCH = 250
+V12_CKPT = os.path.join(_CK, "checkpoint_v12_v5_data_epoch_250.pt")
 V16_EPOCH = 120
 V16_CKPT = os.path.join(_CK, "checkpoint_v16_stage2_msc_epoch_120.pt")
 V16_AGING_P = 15.5
