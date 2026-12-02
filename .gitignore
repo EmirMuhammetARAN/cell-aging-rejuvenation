@@ -136,3 +136,6 @@ private/
 
 # personal project diary (Turkish notes), never commit
 PROJE_GUNLUGU.txt
+
+# personal Claude instructions for this project (keep the diary updated), never commit
+CLAUDE.md
