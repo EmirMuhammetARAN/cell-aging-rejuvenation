@@ -164,6 +164,10 @@ def main():
         if os.path.exists(marker(name)):
             print(f"[skip] {name} (done)")
             continue
+        hold = os.path.join(STATE, f"{name}.hold")
+        if os.path.exists(hold):  # a decision is pending; delete the .hold file to release the step
+            print(f"[hold] {name}: {open(hold, encoding='utf-8').read().strip()[:200]}")
+            continue
         print(f"\n[{datetime.datetime.now():%Y-%m-%d %H:%M}] >>> {name}", flush=True)
         if callable(cmd):
             ok = cmd()
