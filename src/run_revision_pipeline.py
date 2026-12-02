@@ -115,15 +115,63 @@ def v16_phase_vram_gate():
     return ok
 
 
+PILOT = os.path.join(ROOT, "results", "v16_label_pilot")
+DECIDE = [PY, "-u", "src/evaluation/v16_label_pilot_decision.py"]
+SWEEP_T = [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py"]
+
+
+def _pilot_json(*parts):
+    return json.load(open(os.path.join(PILOT, *parts), encoding="utf-8"))
+
+
+def _if_pilot_adopted(name, cmd):
+    """Run-to-run control steps run only if the pre-registered rule adopted the new labels (otherwise nothing changes,
+    so the control is not needed and the GPU moves straight on to the ablation)."""
+    if not _pilot_json("decision.json")["adopt_phase_aligned"]:
+        print(f"    {name}: pilot did not adopt phase_aligned labels -> control not needed, skipped")
+        return True
+    return _run_logged(name, cmd)
+
+
+def v16_phase_control_train():  # legacy labels, identical recipe and seed, stop at epoch 45 (~10 h)
+    return _if_pilot_adopted("v16_phase_control_train", [PY, "-u", V16_TRAIN, "--exp_name", "v16_stage2_msc_repeat",
+                                                         "--stop_after_epoch", "45"])
+
+
+def v16_phase_control_targets():
+    return _if_pilot_adopted("v16_phase_control_targets", SWEEP_T + [
+        "--ckpt", "checkpoint_v16_stage2_msc_repeat_epoch_45.pt", "--label_scheme", "legacy", "--no_sensitivity"])
+
+
+def v16_phase_control_decide():
+    ok = _if_pilot_adopted("v16_phase_control_decide", DECIDE + [
+        "--old", "checkpoint_v16_stage2_msc_epoch_45:legacy", "--new", "checkpoint_v16_stage2_msc_repeat_epoch_45:legacy",
+        "--out_sub", "control"])
+    return ok and _run_logged("v16_phase_control_decide", DECIDE + ["--finalize"])
+
+
+def v16_final_scheme():
+    return _pilot_json("final.json")["final_label_scheme"]
+
+
 def v16_phase_resume_if_adopted():
-    """Pre-registered decision (src/evaluation/v16_label_pilot_decision.py): if the phase-aligned labels are adopted,
-    continue the SAME pilot run to epoch 150 (same cosine schedule). Otherwise keep the legacy labels; nothing to run."""
-    d = json.load(open(os.path.join(ROOT, "results", "v16_label_pilot", "decision.json"), encoding="utf-8"))
-    print(f"    criteria {d['criteria']} -> adopt phase_aligned: {d['adopt_phase_aligned']}")
-    if not d["adopt_phase_aligned"]:
-        print("    legacy labels stay; release the ablation (delete results/pipeline_state/ablation_noprior_train.hold).")
+    """Final decision phase_aligned -> continue the SAME pilot run to epoch 150 (same cosine schedule, ~23-24 h).
+    Otherwise the legacy labels stay and there is nothing to run."""
+    final = _pilot_json("final.json")
+    print(f"    final label scheme: {final['final_label_scheme']} ({final['reason']})")
+    if final["final_label_scheme"] != "phase_aligned":
         return True
     return _run_logged("v16_phase_resume_150", [PY, "-u", V16_TRAIN] + V16_PHASE)
+
+
+def ablation_noprior_train():
+    """No-fibroblast-prior ablation (~33 h, resumes from its last checkpoint) with the FINAL label scheme, so the
+    'with vs without prior' comparison uses the same labels as the paper's v16."""
+    scheme = v16_final_scheme()
+    exp = "v16_stage2_msc_noprior" if scheme == "legacy" else "v16_stage2_msc_phase_noprior"
+    print(f"    ablation: --label_scheme {scheme} --exp_name {exp}")
+    return _run_logged("ablation_noprior_train", [PY, "-u", V16_TRAIN, "--base_ckpt", "none", "--exp_name", exp,
+                                                  "--label_scheme", scheme])
 
 
 V16_SEL = ["--families", "ldm_v16", "--v16_aging_p", str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
@@ -169,17 +217,17 @@ STEPS = [
     # vs P20-42 (fibroblast senescent phase); same recipe, compared at epoch 45 on VAL with a pre-registered rule.
     ("v16_phase_pilot_vram_gate", v16_phase_vram_gate),
     ("v16_phase_pilot_train", [PY, "-u", V16_TRAIN] + V16_PHASE + ["--stop_after_epoch", "45"]),  # resumable
-    ("v16_phase_pilot_targets_legacy", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py", "--ckpt",
-                                        "checkpoint_v16_stage2_msc_epoch_45.pt", "--label_scheme", "legacy",
-                                        "--no_sensitivity"]),
-    ("v16_phase_pilot_targets_phase", [PY, "-u", "src/inference/ldm/sweep_v16_target_val.py", "--ckpt",
-                                       "checkpoint_v16_stage2_msc_phase_epoch_45.pt", "--label_scheme",
-                                       "phase_aligned", "--no_sensitivity"]),
-    ("v16_phase_pilot_decide", [PY, "-u", "src/evaluation/v16_label_pilot_decision.py"]),
-    ("v16_phase_resume_if_adopted", v16_phase_resume_if_adopted),  # ~23 h only if adopted
-    # on hold (.hold file) until the B decision: the no-prior ablation must use the final label scheme
-    ("ablation_noprior_train", [PY, "-u", "src/training/ldm/train_v16_stage2_msc.py",
-                                "--base_ckpt", "none", "--exp_name", "v16_stage2_msc_noprior"]),  # resumes from last ckpt
+    ("v16_phase_pilot_targets_legacy", SWEEP_T + ["--ckpt", "checkpoint_v16_stage2_msc_epoch_45.pt",
+                                                  "--label_scheme", "legacy", "--no_sensitivity"]),
+    ("v16_phase_pilot_targets_phase", SWEEP_T + ["--ckpt", "checkpoint_v16_stage2_msc_phase_epoch_45.pt",
+                                                 "--label_scheme", "phase_aligned", "--no_sensitivity"]),
+    ("v16_phase_pilot_decide", DECIDE),
+    # run-to-run control: only if the pilot adopted the new labels (legacy repeat to epoch 45, ~11.5 h with its sweep)
+    ("v16_phase_control_train", v16_phase_control_train),
+    ("v16_phase_control_targets", v16_phase_control_targets),
+    ("v16_phase_control_decide", v16_phase_control_decide),  # -> results/v16_label_pilot/final.json
+    ("v16_phase_resume_if_adopted", v16_phase_resume_if_adopted),  # ~23 h only if the final scheme is phase_aligned
+    ("ablation_noprior_train", ablation_noprior_train),  # final label scheme; resumes from its last checkpoint
 ]
 
 

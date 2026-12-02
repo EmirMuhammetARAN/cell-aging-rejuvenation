@@ -20,7 +20,16 @@ Edge case, fixed together with the rule: a run with no admissible target (acc fl
 direction. If only the old run fails a direction, the new run passes the criteria for that direction; if the new run
 fails one, the new labels are not adopted.
 
-Outputs: results/v16_label_pilot/decision.{json,md}, per_crop_clock.csv
+Run-to-run control (added 2026-12-02 BEFORE any pilot result, PROJE_GUNLUGU 12.12). The two runs share seed 2026 and
+data order, but training is not bit-deterministic (bf16, cudnn.benchmark), so part of any difference is run-to-run
+noise, which the image-level CI does not measure. Therefore, ONLY IF the rule above adopts the new labels, a second
+legacy run with the identical recipe (exp v16_stage2_msc_repeat, epoch 45) is compared with the original legacy run
+by the same procedure (--old/--new/--out_sub control). Final decision (--finalize):
+  phase_aligned only if the pilot's aging paired difference has CI lower bound > |control's aging paired difference|
+  (point estimate); if the control has no admissible aging target, the adoption is not confirmed -> legacy.
+  If the rule above does not adopt, the final scheme is legacy and no control is run.
+
+Outputs: results/v16_label_pilot/decision.{json,md}, per_crop_clock.csv; control/ (same files); final.json
 """
 
 import argparse
@@ -58,21 +67,59 @@ def row_at(d, direction, p):
     return next(r for r in d["results"] if r["direction"] == direction and float(r["target_P"]) == float(p))
 
 
+def finalize():
+    pilot = json.load(open(os.path.join(OUT, "decision.json"), encoding="utf-8"))
+    final = {"pilot_adopts_phase_aligned": pilot["adopt_phase_aligned"]}
+    if not pilot["adopt_phase_aligned"]:
+        final.update(final_label_scheme="legacy", reason="pre-registered rule did not adopt phase_aligned labels")
+    else:
+        ctrl = json.load(open(os.path.join(OUT, "control", "decision.json"), encoding="utf-8"))
+        pdiff = pilot["aging"].get("paired_diff_new_minus_old")
+        cd = ctrl["aging"].get("paired_diff_new_minus_old")
+        repeat_ok = ctrl["selected_targets"]["new"]["aging"] is not None
+        if pdiff is None:  # original legacy run failed the aging accuracy floor at epoch 45
+            ok = not repeat_ok
+            why = ("original legacy run has no admissible aging target; the legacy repeat "
+                   + ("also has none -> reproducible" if ok else "has one -> could be run-to-run noise"))
+        elif cd is None:
+            ok, why = False, "legacy repeat has no admissible aging target -> run-to-run noise too large"
+        else:
+            noise = abs(cd[0])
+            ok = pdiff[1] > noise
+            why = f"pilot aging diff CI lower bound {pdiff[1]:.3f} {'>' if ok else '<='} |control diff| {noise:.3f}"
+        final.update(final_label_scheme="phase_aligned" if ok else "legacy", reason=why,
+                     pilot_aging_paired_diff=pdiff, control_aging_paired_diff=cd)
+    json.dump(final, open(os.path.join(OUT, "final.json"), "w", encoding="utf-8"), indent=2)
+    print(f"[final] {final}")
+
+
 def main():
+    global OUT
     ap = argparse.ArgumentParser(description="v16 label-scheme pilot decision (val only)")
     ap.add_argument("--B", type=int, default=2000)
+    ap.add_argument("--old", help="tag:scheme of the reference run (default: original legacy run, epoch 45)")
+    ap.add_argument("--new", help="tag:scheme of the compared run (default: phase_aligned pilot, epoch 45)")
+    ap.add_argument("--out_sub", default="", help="sub-folder of results/v16_label_pilot (control run: 'control')")
+    ap.add_argument("--finalize", action="store_true", help="combine pilot (+ control) into final.json")
     args = ap.parse_args()
+    if args.finalize:
+        return finalize()
+    runs = dict(RUNS)
+    for k in ("old", "new"):
+        if getattr(args, k):
+            runs[k] = tuple(getattr(args, k).split(":"))
+    OUT = os.path.join(OUT, args.out_sub) if args.out_sub else OUT
     rng = np.random.default_rng(0)
     os.makedirs(OUT, exist_ok=True)
 
-    sw = {k: load_sweep(tag, scheme) for k, (tag, scheme) in RUNS.items()}
-    sel = {k: sw[k]["best_target_passage"] for k in RUNS}
+    sw = {k: load_sweep(tag, scheme) for k, (tag, scheme) in runs.items()}
+    sel = {k: sw[k]["best_target_passage"] for k in runs}
     print(f"selected targets: {sel}", flush=True)
 
     sc = Scorers()
     real = {d: sc.score_folder(os.path.join(VAL, c))[0] for d, c in SRC.items()}
-    res, per_crop = {"selected_targets": sel, "label_schemes": {k: v[1] for k, v in RUNS.items()},
-                     "checkpoints": {k: v[0] + ".pt" for k, v in RUNS.items()}, "B": args.B}, []
+    res, per_crop = {"selected_targets": sel, "label_schemes": {k: v[1] for k, v in runs.items()},
+                     "checkpoints": {k: v[0] + ".pt" for k, v in runs.items()}, "B": args.B}, []
     for direction in ("aging", "rejuv"):
         r = real[direction]
         info = {}
@@ -82,7 +129,7 @@ def main():
             info["note"] = "old run has no admissible target -> new run passes this direction's criteria"
         else:
             sc_run = {}
-            for k, (tag, _) in RUNS.items():
+            for k, (tag, _) in runs.items():
                 p = sel[k][direction]
                 s = sc.score_folder(os.path.join(SWEEP, tag, f"{direction}_P{p:g}"))[0]
                 assert s["file"] == r["file"], f"{k} {direction}: generated files do not match the val inputs"
