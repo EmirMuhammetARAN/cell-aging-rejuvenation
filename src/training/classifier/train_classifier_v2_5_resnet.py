@@ -144,7 +144,18 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--data_dir", type=str, default=os.path.join(root_dir, "data", "processed_v5"))
     p.add_argument("--save_path", type=str, default=os.path.join(root_dir, "checkpoints", "classifier", "classifier_v2_5_resnet.pth"))
+    p.add_argument("--gold_only", action="store_true",
+                   help="train only on expert-annotated (VIA) crops: drop Mask R-CNN pseudo-labelled 'unl_*' files. "
+                        "Sensitivity check for the judge; every other setting stays identical to v2.5.")
+    p.add_argument("--smoke_test", action="store_true",
+                   help="run one training step on one batch, print peak VRAM, and exit (no checkpoint written)")
     return p.parse_args()
+
+
+def is_gold_image(path: str) -> bool:
+    """Expert-annotated crop (not a Mask R-CNN pseudo-label, whose file names start with 'unl_')."""
+    from torchvision.datasets.folder import IMG_EXTENSIONS, has_file_allowed_extension
+    return has_file_allowed_extension(path, IMG_EXTENSIONS) and not os.path.basename(path).startswith("unl_")
 
 
 def main():
@@ -178,8 +189,9 @@ def main():
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
 
-    train_ds = ImageFolder(root=train_dir, transform=train_transform)
-    val_ds = ImageFolder(root=val_dir, transform=val_transform)
+    train_ds = ImageFolder(root=train_dir, transform=train_transform,
+                           is_valid_file=is_gold_image if args.gold_only else None)
+    val_ds = ImageFolder(root=val_dir, transform=val_transform)  # val is expert-annotated in both cases
     assert train_ds.class_to_idx == {"senescent": 0, "young": 1}, f"Unexpected mapping: {train_ds.class_to_idx}"
     assert val_ds.class_to_idx == train_ds.class_to_idx
 
@@ -210,7 +222,8 @@ def main():
     print("CLASSIFIER V2.5 (RESNET-18) TRAINING - DATA PROCESSED_V5 (ZERO TEST PEEKING)")
     print("=" * 78)
     print(f"Device: {device} | AMP: {amp_dtype} | Batch Size: {args.batch_size} | Epochs: {args.epochs}")
-    print(f"Train samples: {len(train_ds)} (senescent={counts[0]}, young={counts[1]}) | Class weights: {class_weights.round(3).tolist()}")
+    print(f"Train samples: {len(train_ds)} (senescent={counts[0]}, young={counts[1]}) | Class weights: {class_weights.round(3).tolist()}"
+          f" | {'GOLD-ONLY (expert labels)' if args.gold_only else 'gold + pseudo-labels'}")
     print(f"Val samples:   {len(val_ds)} (plate-disjoint val set)")
 
     model = build_resnet18_binary(pretrained=True).to(device, memory_format=torch.channels_last)
@@ -253,6 +266,27 @@ def main():
     patience_counter = 0
     history = []
     t_start = time.time()
+
+    if args.smoke_test:
+        model.train()
+        torch.cuda.reset_peak_memory_stats()
+        images, labels = next(iter(train_loader))
+        images = images.to(device, memory_format=torch.channels_last, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
+            loss = train_criterion(model(images), labels)
+        loss.backward()
+        optimizer.step()
+        update_ema(ema_params, mod_params, ema_buffers, mod_buffers, args.ema_decay)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
+            vx, _ = next(iter(val_loader))
+            ema_model(vx.to(device, memory_format=torch.channels_last))
+        torch.cuda.synchronize()
+        print(f"[SMOKE] batch {images.shape[0]} @ {images.shape[-1]}px | "
+              f"peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GB | "
+              f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GB")
+        return
 
     for epoch in range(1, args.epochs + 1):
         t_ep = time.time()
@@ -348,7 +382,8 @@ def main():
             print(f"\n[!] Early stopping triggered at epoch {epoch} (patience={args.patience}).")
             break
 
-    hist_csv = os.path.join(results_dir, "classifier_v2_5_resnet_history.csv")
+    # named after the checkpoint so the gold-only run cannot overwrite the v2.5 history
+    hist_csv = os.path.join(results_dir, os.path.splitext(os.path.basename(args.save_path))[0] + "_history.csv")
     pd.DataFrame(history).to_csv(hist_csv, index=False)
 
     elapsed = time.time() - t_start

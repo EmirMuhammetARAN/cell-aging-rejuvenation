@@ -111,6 +111,12 @@ STEPS = [
     ("shield_panels", [PY, "-u", "src/evaluation/shield_panels.py"]),
     ("fov_morphometry", [PY, "-u", "src/evaluation/eval_fov_4model_v5.py"]),
     ("image_level_stats", [PY, "-u", "src/evaluation/image_level_stats_v5.py", "--seed", "2026", "--rescore"]),
+    # Judge sensitivity: same ResNet-18 recipe on the 923 expert-annotated crops only (no Mask R-CNN pseudo-labels).
+    # Smoke test 2026-12-02: batch 64 @ 512 px -> peak reserved 5.02 GB (eval: 1.00 GB).
+    ("judge_gold_only_train", [PY, "-u", "src/training/classifier/train_classifier_v2_5_resnet.py", "--gold_only",
+                               "--save_path", os.path.join(ROOT, "checkpoints", "classifier",
+                                                           "classifier_v2_5_resnet_goldonly.pth")]),
+    ("judge_gold_only_eval", [PY, "-u", "src/evaluation/judge_gold_only_check.py", "--seed", "2026"]),
     ("ablation_noprior_train", [PY, "-u", "src/training/ldm/train_v16_stage2_msc.py",
                                 "--base_ckpt", "none", "--exp_name", "v16_stage2_msc_noprior"]),  # resumes from last ckpt
 ]
