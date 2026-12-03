@@ -29,3 +29,8 @@ DDIM_STEPS = 100
 
 # Folder names of the regenerated v16 test outputs (seed-specific)
 V16_RUN = "selected_seed{seed}"
+
+# Final-round output settings (PROJE_GUNLUGU 12.17 / 12.19 / 12.21). New final-round scripts read these; the outputs
+# produced so far used the original decoder and torchvision save_image (.jpg = PIL JPEG quality 75).
+VAE_DECODER = None  # None = original SD VAE decoder; else path of the adopted fine-tuned decoder (decoder pilot A)
+OUTPUT_JPEG_QUALITY = 75  # real crops are PIL quality 95; switch to 95 only by the user's decision (12.19)

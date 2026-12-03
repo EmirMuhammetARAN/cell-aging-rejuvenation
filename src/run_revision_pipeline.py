@@ -90,32 +90,82 @@ def _run_logged(name, cmd):
         return subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode == 0
 
 
-def v16_phase_vram_gate():
-    """Measure before the long pilot: 4 Stage 2 training micro-batches at batch 4 (512 px) + one val pass + the
-    visual sweep, alone on the GPU. Peak = max(torch peak reserved, nvidia-smi whole-card use polled every second)."""
-    name = "v16_phase_pilot_vram_gate"
-    cmd = [PY, "-u", V16_TRAIN, "--smoke", "4"] + V16_PHASE[:2]
+def _vram_gate(name, cmds, extra=None):
+    """Run smoke commands one after another ALONE on the GPU before a long job. Peak = max(torch peak reserved printed
+    by each smoke as '[SMOKE] ... peak reserved X GB', nvidia-smi whole-card use polled every second). Fails (and the
+    pipeline stops) if a command fails or either peak exceeds VRAM_LIMIT_GB. `extra(out)` may add fields to the record."""
     log = os.path.join(STATE, f"{name}.log")
-    smi_peak = 0.0
+    smi_peak, rcs = 0.0, []
     start = os.path.getsize(log) if os.path.exists(log) else 0  # the log is appended: parse only this run
     with open(log, "a", encoding="utf-8") as lf:
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
-        while proc.poll() is None:
-            q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                               capture_output=True, text=True).stdout.split()
-            if q:
-                smi_peak = max(smi_peak, float(q[0]) / 1024)
-            time.sleep(1)
+        for cmd in cmds:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+            while proc.poll() is None:
+                q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True).stdout.split()
+                if q:
+                    smi_peak = max(smi_peak, float(q[0]) / 1024)
+                time.sleep(1)
+            rcs.append(proc.returncode)
+            if proc.returncode != 0:
+                break
     with open(log, "rb") as f:
         f.seek(start)
         out = f.read().decode("utf-8", errors="replace")
     torch_peak = max([float(x) for x in re.findall(r"\[SMOKE\].*?peak reserved ([0-9.]+) GB", out)] or [float("nan")])
-    ok = proc.returncode == 0 and torch_peak <= VRAM_LIMIT_GB and smi_peak <= VRAM_LIMIT_GB
+    ok = len(rcs) == len(cmds) and all(rc == 0 for rc in rcs) and torch_peak <= VRAM_LIMIT_GB and smi_peak <= VRAM_LIMIT_GB
     rec = {"torch_peak_reserved_gb": torch_peak, "nvidia_smi_peak_gb": round(smi_peak, 2), "limit_gb": VRAM_LIMIT_GB,
-           "returncode": proc.returncode, "ok": ok, "time": datetime.datetime.now().isoformat()}
+           "returncodes": rcs, "ok": ok, "time": datetime.datetime.now().isoformat()}
+    if ok and extra is not None:
+        rec.update(extra(out))
     json.dump(rec, open(os.path.join(STATE, f"{name}.json"), "w"), indent=2)
     print(f"    VRAM gate: {rec}")
     return ok
+
+
+def v16_phase_vram_gate():
+    """Measure before the long pilot: 4 Stage 2 training micro-batches at batch 4 (512 px) + one val pass + the
+    visual sweep, alone on the GPU."""
+    return _vram_gate("v16_phase_pilot_vram_gate", [[PY, "-u", V16_TRAIN, "--smoke", "4"] + V16_PHASE[:2]])
+
+
+# ---- A: VAE decoder pilot (PROJE_GUNLUGU 12.17; recipe and decision rule written before any result)
+DEC_TRAIN = "src/training/vae/train_vae_decoder.py"
+DEC_EVAL = [PY, "-u", "src/evaluation/vae_decoder_pilot.py"]
+DEC_STEPS_MAX, DEC_SAVE_EVERY, DEC_HOURS_PER_ARM = 15000, 2500, 3.5
+
+
+def _decoder_steps_from_smoke(out):
+    """Pre-registered (12.17): 15000 steps, reduced (in multiples of the 2500-step snapshot interval, at least 5000)
+    if the measured GAN-arm speed would need more than ~3.5 h per arm. Same number for both arms."""
+    sec = float(re.findall(r"\[SMOKE\] variant=gan.*?time/step=([0-9.]+)s", out)[-1])
+    fit = int(DEC_HOURS_PER_ARM * 3600 / max(sec, 1e-6)) // DEC_SAVE_EVERY * DEC_SAVE_EVERY
+    steps = max(2 * DEC_SAVE_EVERY, min(DEC_STEPS_MAX, fit))
+    return {"gan_sec_per_step": sec, "train_steps": steps, "est_hours_per_arm": round(steps * sec / 3600, 2)}
+
+
+def decoder_vram_gate():
+    """Before the decoder runs: 6 steps of the GAN arm (largest: decoder + LPIPS + PatchGAN, discriminator on from
+    step 0) + one 512 px val decode, then the evaluation paths (val latents, reconstruction, classifier, LPIPS, one
+    v16 translation batch + decode), alone on the GPU. Also fixes the step count from the measured speed."""
+    return _vram_gate("decoder_vram_gate", [[PY, "-u", DEC_TRAIN, "--variant", "gan", "--smoke", "6"],
+                                            DEC_EVAL + ["smoke"]], extra=_decoder_steps_from_smoke)
+
+
+DOSE = "src/inference/ldm/eval_v16_dose_response.py"
+
+
+def v16_dose_response_vram_gate():
+    """Before the dose-response test: one batch of 4 val crops for the first target of each direction."""
+    return _vram_gate("v16_dose_response_vram_gate", [[PY, "-u", DOSE, "--smoke"]])
+
+
+def decoder_train(variant):
+    def run():
+        steps = json.load(open(os.path.join(STATE, "decoder_vram_gate.json"), encoding="utf-8"))["train_steps"]
+        print(f"    decoder {variant}: {steps} steps")
+        return _run_logged(f"decoder_train_{variant}", [PY, "-u", DEC_TRAIN, "--variant", variant, "--steps", str(steps)])
+    return run
 
 
 PILOT = os.path.join(ROOT, "results", "v16_label_pilot")
@@ -231,6 +281,19 @@ STEPS = [
     ("v16_phase_control_decide", v16_phase_control_decide),  # -> results/v16_label_pilot/final.json
     ("v16_phase_resume_if_adopted", v16_phase_resume_if_adopted),  # ~23 h only if the final scheme is phase_aligned
     ("ablation_noprior_train", ablation_noprior_train),  # final label scheme; resumes from its last checkpoint
+    # ---- A: VAE decoder pilot (12.17). Order relative to the ablation: user's decision of 2 Dec (ablation first);
+    # both are resumable, so these steps can be moved before the ablation without losing work.
+    ("decoder_vram_gate", decoder_vram_gate),
+    ("decoder_train_l1lpips", decoder_train("l1lpips")),  # resumable
+    ("decoder_train_gan", decoder_train("gan")),  # resumable
+    ("decoder_select_l1lpips", DEC_EVAL + ["select", "--variant", "l1lpips"]),
+    ("decoder_select_gan", DEC_EVAL + ["select", "--variant", "gan"]),
+    ("decoder_decide", DEC_EVAL + ["decide"]),
+    ("decoder_downstream_val", DEC_EVAL + ["downstream"]),  # secondary: does the decoder change v12/v16 val dP?
+    # ---- final round (12.19 / 12.21): uses benchmark_config.VAE_DECODER and OUTPUT_JPEG_QUALITY.
+    # v16_dose_response_test is held (.hold) until the decoder and output-format decisions are made.
+    ("v16_dose_response_vram_gate", v16_dose_response_vram_gate),
+    ("v16_dose_response_test", [PY, "-u", DOSE]),  # pre-registered grid, nothing selected; resumable per target
 ]
 
 
