@@ -138,6 +138,29 @@ def run_validation(model, val_loader, device, amp_dtype):
 
 @torch.no_grad()
 def save_sweep(model, val_ds, results_dir, tag, device):
+    """Visual sweeps only (nothing is selected from them). Two memory settings are switched on ONLY during the sweep
+    and restored after, so training itself runs exactly as before:
+      - VAE slicing: decode one image at a time (a 6-image FP32 decode at 512 px alone reserves ~9-10 GB);
+      - cudnn.benchmark off: its algorithm search on each new sweep shape briefly reserved up to ~10 GB.
+    Without them the pipeline VRAM gate measured 11.4-11.6 GB (2026-12-03; training alone peaked at 6.7 GB).
+    Sweep images can differ from earlier runs' sweeps in the last bits (other cuDNN kernels); RNG use is unchanged."""
+    was_slicing, was_bench = getattr(model.vae, 'use_slicing', False), torch.backends.cudnn.benchmark
+    if device == 'cuda':
+        torch.cuda.empty_cache()
+    model.vae.enable_slicing()
+    torch.backends.cudnn.benchmark = False
+    try:
+        _save_sweep(model, val_ds, results_dir, tag, device)
+    finally:
+        torch.backends.cudnn.benchmark = was_bench
+        if not was_slicing:
+            model.vae.disable_slicing()
+        if device == 'cuda':
+            torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def _save_sweep(model, val_ds, results_dir, tag, device):
     """Generates noise->image MSC sweep and SDEdit Aging & Rejuvenation sweeps on real test MSC crops."""
     tg = SWEEP_TARGETS[getattr(val_ds, 'label_scheme', 'legacy')]
     # 1. Noise -> Image sweep with cell_type = 1 (MSC)

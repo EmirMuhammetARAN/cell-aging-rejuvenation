@@ -97,6 +97,7 @@ def v16_phase_vram_gate():
     cmd = [PY, "-u", V16_TRAIN, "--smoke", "4"] + V16_PHASE[:2]
     log = os.path.join(STATE, f"{name}.log")
     smi_peak = 0.0
+    start = os.path.getsize(log) if os.path.exists(log) else 0  # the log is appended: parse only this run
     with open(log, "a", encoding="utf-8") as lf:
         proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
         while proc.poll() is None:
@@ -105,7 +106,9 @@ def v16_phase_vram_gate():
             if q:
                 smi_peak = max(smi_peak, float(q[0]) / 1024)
             time.sleep(1)
-    out = open(log, encoding="utf-8", errors="replace").read()
+    with open(log, "rb") as f:
+        f.seek(start)
+        out = f.read().decode("utf-8", errors="replace")
     torch_peak = max([float(x) for x in re.findall(r"\[SMOKE\].*?peak reserved ([0-9.]+) GB", out)] or [float("nan")])
     ok = proc.returncode == 0 and torch_peak <= VRAM_LIMIT_GB and smi_peak <= VRAM_LIMIT_GB
     rec = {"torch_peak_reserved_gb": torch_peak, "nvidia_smi_peak_gb": round(smi_peak, 2), "limit_gb": VRAM_LIMIT_GB,
