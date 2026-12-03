@@ -116,9 +116,12 @@ def fid_se(gen_dir, gen_files, ref):
     r = np.concatenate([features(d, fs) for d, fs in ref])
     rg = np.array([source_image(f) for _, fs in ref for f in fs])
     full = fid_from_feats(g, r)
-    groups = sorted(set(gg) | set(rg))
+    # a replicate needs >= 2 images per side (never binds on the real splits; only in tiny debug runs)
+    groups = [u for u in sorted(set(gg) | set(rg)) if (gg != u).sum() >= 2 and (rg != u).sum() >= 2]
     reps = np.array([fid_from_feats(g[gg != u], r[rg != u]) for u in groups])
     k = len(groups)
+    if k < 2:
+        return full, float("nan")
     return full, float(np.sqrt((k - 1) / k * np.sum((reps - reps.mean()) ** 2)))
 
 
