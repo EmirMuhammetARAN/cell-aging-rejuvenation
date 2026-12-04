@@ -24,6 +24,8 @@ root_dir = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+from src.benchmark_config import OUTPUT_JPEG_QUALITY  # noqa: E402  (12.26: q95 = the real crops' format)
+from src.utils.image_io import save_jpeg, stale  # noqa: E402
 from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
 from models.cut.generator import CUTGenerator
@@ -238,7 +240,7 @@ def run_cut_seed_sweep(
 
         for fname in tqdm(young_files, desc=f"CUT Ep{cut_epoch} Aging (Seed {seed})", leave=False):
             out_p = os.path.join(aging_dir, fname)
-            if force_regen or not os.path.exists(out_p):
+            if force_regen or stale(out_p, OUTPUT_JPEG_QUALITY):
                 img = transform_gen(Image.open(os.path.join(TEST_YOUNG, fname)).convert("RGB")).unsqueeze(0).to(
                     device, memory_format=torch.channels_last
                 )
@@ -246,11 +248,11 @@ def run_cut_seed_sweep(
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = aging_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                save_jpeg(fake, out_p, OUTPUT_JPEG_QUALITY)
 
         for fname in tqdm(senes_files, desc=f"CUT Ep{cut_epoch} Reju (Seed {seed})", leave=False):
             out_p = os.path.join(reju_dir, fname)
-            if force_regen or not os.path.exists(out_p):
+            if force_regen or stale(out_p, OUTPUT_JPEG_QUALITY):
                 img = transform_gen(Image.open(os.path.join(TEST_SENES, fname)).convert("RGB")).unsqueeze(0).to(
                     device, memory_format=torch.channels_last
                 )
@@ -258,7 +260,7 @@ def run_cut_seed_sweep(
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = reju_G(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                save_jpeg(fake, out_p, OUTPUT_JPEG_QUALITY)
 
         rec, preds_a, preds_r = evaluate_seed_outputs(
             seed, aging_dir, reju_dir, young_files, senes_files,
@@ -324,7 +326,7 @@ def run_cyclegan_seed_sweep(
 
         for fname in tqdm(young_files, desc=f"CycleGAN Ep{cyclegan_epoch} Aging (Seed {seed})", leave=False):
             out_p = os.path.join(aging_dir, fname)
-            if force_regen or not os.path.exists(out_p):
+            if force_regen or stale(out_p, OUTPUT_JPEG_QUALITY):
                 img = transform_gen(Image.open(os.path.join(TEST_YOUNG, fname)).convert("RGB")).unsqueeze(0).to(
                     device, memory_format=torch.channels_last
                 )
@@ -332,11 +334,11 @@ def run_cyclegan_seed_sweep(
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_AB(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                save_jpeg(fake, out_p, OUTPUT_JPEG_QUALITY)
 
         for fname in tqdm(senes_files, desc=f"CycleGAN Ep{cyclegan_epoch} Reju (Seed {seed})", leave=False):
             out_p = os.path.join(reju_dir, fname)
-            if force_regen or not os.path.exists(out_p):
+            if force_regen or stale(out_p, OUTPUT_JPEG_QUALITY):
                 img = transform_gen(Image.open(os.path.join(TEST_SENES, fname)).convert("RGB")).unsqueeze(0).to(
                     device, memory_format=torch.channels_last
                 )
@@ -344,7 +346,7 @@ def run_cyclegan_seed_sweep(
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_BA(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(out_p)
+                save_jpeg(fake, out_p, OUTPUT_JPEG_QUALITY)
 
         rec, preds_a, preds_r = evaluate_seed_outputs(
             seed, aging_dir, reju_dir, young_files, senes_files,

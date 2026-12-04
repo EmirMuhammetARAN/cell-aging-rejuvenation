@@ -34,7 +34,6 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import functional as TF
-from torchvision.utils import save_image
 from pytorch_fid import fid_score
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -52,6 +51,9 @@ from models.ldm.model_lpips import CellLDM
 from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
 from src.inference.ldm.eval_v16_trajectory import run_trajectory
+from models.ldm.vae_decoder import apply_benchmark_decoder
+from src import benchmark_config as BC
+from src.utils.image_io import save_jpeg, stale
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 torch.backends.cudnn.benchmark = False
@@ -117,6 +119,7 @@ def load_v12_model():
             pad = torch.zeros(1, w.shape[1], device=w.device)
             sd['class_embedding.weight'] = torch.cat([w, pad], dim=0)
     model.unet.load_state_dict(sd)
+    apply_benchmark_decoder(model.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     # Keep only the active EMA UNet weights on GPU (translate() falls back to model.unet)
     model.ema_unet = None
     model.vae.enable_slicing()
@@ -165,6 +168,8 @@ def generate_v12_all_seeds(force_regen=False):
                 if (mdata.get('ckpt_sha256') == v12_sha256 and
                         mdata.get('batch_size') == BATCH_SIZE and
                         mdata.get('precision') == 'fp32' and
+                        mdata.get('jpeg_quality') == BC.OUTPUT_JPEG_QUALITY and
+                        mdata.get('decoder') == BC.VAE_DECODER and
                         len(os.listdir(aging_dir)) == len(young_files) and
                         len(os.listdir(rejuv_dir)) == len(senes_files)):
                     print(f"[*] V12 Seed {seed} already generated with verified manifest. Skipping generation.", flush=True)
@@ -190,7 +195,7 @@ def generate_v12_all_seeds(force_regen=False):
         done_batches_a = 0
         for b_idx, i in enumerate(range(0, len(young_files), BATCH_SIZE)):
             b_files = young_files[i:i + BATCH_SIZE]
-            if not force_regen and all(os.path.exists(os.path.join(aging_dir, f)) for f in b_files):
+            if not force_regen and not any(stale(os.path.join(aging_dir, f), BC.OUTPUT_JPEG_QUALITY) for f in b_files):
                 with torch.no_grad():
                     _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
                     _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
@@ -206,7 +211,7 @@ def generate_v12_all_seeds(force_regen=False):
                     use_ema=True
                 )
             for f, fake in zip(b_files, fakes):
-                save_image(fake.float().cpu().clamp(0, 1), os.path.join(aging_dir, f))
+                save_jpeg(fake.float().cpu().clamp(0, 1), os.path.join(aging_dir, f), BC.OUTPUT_JPEG_QUALITY)
             del b_tensor, fakes
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -224,7 +229,7 @@ def generate_v12_all_seeds(force_regen=False):
         done_batches_r = 0
         for b_idx, i in enumerate(range(0, len(senes_files), BATCH_SIZE)):
             b_files = senes_files[i:i + BATCH_SIZE]
-            if not force_regen and all(os.path.exists(os.path.join(rejuv_dir, f)) for f in b_files):
+            if not force_regen and not any(stale(os.path.join(rejuv_dir, f), BC.OUTPUT_JPEG_QUALITY) for f in b_files):
                 with torch.no_grad():
                     _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
                     _ = torch.randn((len(b_files), 4, 64, 64), device=DEVICE)
@@ -240,7 +245,7 @@ def generate_v12_all_seeds(force_regen=False):
                     use_ema=True
                 )
             for f, fake in zip(b_files, fakes):
-                save_image(fake.float().cpu().clamp(0, 1), os.path.join(rejuv_dir, f))
+                save_jpeg(fake.float().cpu().clamp(0, 1), os.path.join(rejuv_dir, f), BC.OUTPUT_JPEG_QUALITY)
             del b_tensor, fakes
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -262,6 +267,8 @@ def generate_v12_all_seeds(force_regen=False):
             'ddim_steps': DDIM_STEPS,
             'precision': 'fp32',
             'deterministic': True,
+            'jpeg_quality': BC.OUTPUT_JPEG_QUALITY,
+            'decoder': BC.VAE_DECODER,
             'aging_params': {'strength': AGING_STRENGTH, 'cfg': AGING_CFG, 'n_total': len(young_files)},
             'rejuv_params': {'strength': REJUV_STRENGTH, 'cfg': REJUV_CFG, 'n_total': len(senes_files)},
         }
@@ -309,6 +316,15 @@ def make_v16_args(seed, out_dir, progressive=True, fixed_passage_control=False):
     )
 
 
+def _traj_done(traj_dir, pref):
+    """A finished trajectory folder made with the current output format and decoder (12.26); older ones are redone."""
+    summary, manifest = os.path.join(traj_dir, f'{pref}_trajectory_summary.csv'), os.path.join(traj_dir, 'manifest.json')
+    if not (os.path.exists(summary) and os.path.exists(manifest)):
+        return False
+    m = json.load(open(manifest, encoding='utf-8'))
+    return m.get('jpeg_quality') == BC.OUTPUT_JPEG_QUALITY and m.get('decoder') == BC.VAE_DECODER
+
+
 def generate_v16_all_seeds():
     print("\n" + "=" * 80)
     print(" PHASE 2B: LDM v16 STAGE 2 (VAL-SELECTED, src/benchmark_config.py) 5-SEED PAIRED EVALUATION ")
@@ -321,16 +337,31 @@ def generate_v16_all_seeds():
             dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
             pref = 'rejuvenation' if d == 'rejuvenation' else 'aging'
             traj_dir = os.path.join(out_dir, dir_name)
-            summary_path = os.path.join(traj_dir, f'{pref}_trajectory_summary.csv')
-            manifest_path = os.path.join(traj_dir, 'manifest.json')
 
-            if os.path.exists(summary_path) and os.path.exists(manifest_path):
+            if _traj_done(traj_dir, pref):
                 print(f"[*] V16 Seed {seed} {d} already fully completed (summary CSV verified). Skipping.", flush=True)
                 continue
 
             if os.path.exists(traj_dir):
                 print(f"[*] Resuming partial trajectory directory for V16 Seed {seed} {d}...", flush=True)
 
+            run_trajectory(d, args)
+
+
+def generate_noprior_all_seeds():
+    """No-prior ablation test (12.26): the v16 test protocol (5 seeds, same trajectories, same settings) with the
+    ablation's own val-selected checkpoint and targets (benchmark_config.NOPRIOR_*, written by the q95 selection)."""
+    assert BC.NOPRIOR_CKPT and BC.NOPRIOR_AGING_P is not None, "run the q95 no-prior selection first"
+    for seed in SEEDS:
+        out_dir = os.path.join(root_dir, 'results', 'v16_stage2_evaluation', f'noprior_seed{seed}')
+        args = make_v16_args(seed=seed, out_dir=out_dir, progressive=True, fixed_passage_control=False)
+        args.ckpt, args.min_passage, args.max_passage = BC.NOPRIOR_CKPT, BC.NOPRIOR_REJUV_P, BC.NOPRIOR_AGING_P
+        for d in ['rejuvenation', 'aging']:
+            dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
+            pref = 'rejuvenation' if d == 'rejuvenation' else 'aging'
+            if _traj_done(os.path.join(out_dir, dir_name), pref):
+                print(f"[*] No-prior seed {seed} {d} already completed. Skipping.", flush=True)
+                continue
             run_trajectory(d, args)
 
 
@@ -536,7 +567,7 @@ def run_phase3_ablations():
         dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
         pref = 'rejuvenation' if d == 'rejuvenation' else 'aging'
         traj_dir = os.path.join(out_ctrl1, dir_name)
-        if os.path.exists(os.path.join(traj_dir, f'{pref}_trajectory_summary.csv')):
+        if _traj_done(traj_dir, pref):
             print(f"[*] Ablation Control 1 (Fixed Strength/CFG) {d} already completed. Skipping.", flush=True)
             continue
         if os.path.exists(traj_dir):
@@ -550,7 +581,7 @@ def run_phase3_ablations():
         dir_name = 'rejuvenation_trajectory' if d == 'rejuvenation' else 'aging_trajectory'
         pref = 'rejuvenation' if d == 'rejuvenation' else 'aging'
         traj_dir = os.path.join(out_ctrl2, dir_name)
-        if os.path.exists(os.path.join(traj_dir, f'{pref}_trajectory_summary.csv')):
+        if _traj_done(traj_dir, pref):
             print(f"[*] Ablation Control 2 (Fixed Passage) {d} already completed. Skipping.", flush=True)
             continue
         if os.path.exists(traj_dir):
@@ -561,7 +592,8 @@ def run_phase3_ablations():
 if __name__ == '__main__':
     prevent_windows_sleep()
     parser = argparse.ArgumentParser()
-    parser.add_argument('--phase', choices=['all', 'v12', 'v16', 'v16_full', 'metrics', 'ablation'], default='all')
+    parser.add_argument('--phase', choices=['all', 'v12', 'v16', 'v16_full', 'metrics', 'ablation', 'noprior'],
+                        default='all')
     parser.add_argument('--force_v12', action='store_true', default=False)
     cli_args = parser.parse_args()
 
@@ -573,4 +605,6 @@ if __name__ == '__main__':
         evaluate_5seed_master_table()
     if cli_args.phase in ('all', 'v16_full', 'ablation'):
         run_phase3_ablations()
+    if cli_args.phase == 'noprior':  # only on request: needs the q95 no-prior selection (benchmark_config.NOPRIOR_*)
+        generate_noprior_all_seeds()
 

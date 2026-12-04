@@ -41,9 +41,19 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from src import benchmark_config as BC  # noqa: E402
-from src.utils.image_io import save_jpeg  # noqa: E402
+from src.utils.image_io import save_jpeg, stale  # noqa: E402
 
-GRID = {"aging": (15.5, 20.0, 25.0, 30.0, 35.0), "rejuv": (10.0, 8.0, 6.0, 4.0, 2.0)}
+PREREG = {"aging": (15.5, 20.0, 25.0, 30.0, 35.0), "rejuv": (10.0, 8.0, 6.0, 4.0, 2.0)}  # 12.21, fixed
+
+
+def _with_selected(direction):
+    """12.26 (written before any q95 result): if the q95 val re-selection moves the operating point off the grid, it
+    is added as an extra, marked point. The pre-registered grid itself, and the slope computed on it alone, stay."""
+    sel = float(BC.V16_AGING_P if direction == "aging" else BC.V16_REJUV_P)
+    return tuple(sorted(set(PREREG[direction]) | {sel}, reverse=direction == "rejuv"))
+
+
+GRID = {d: _with_selected(d) for d in PREREG}
 SRC = {"aging": "young", "rejuv": "senescent"}
 TGT = {"aging": "senescent", "rejuv": "young"}
 SEED, BS = 2026, 4
@@ -73,9 +83,8 @@ def load_v16():
     from models.ldm.model_v16 import CellLDM_v16
     m = CellLDM_v16().to(DEVICE)
     m.load_state_dicts(torch.load(BC.V16_CKPT, map_location="cpu"))
-    if BC.VAE_DECODER:
-        from models.ldm.vae_decoder import load_decoder
-        load_decoder(m.vae, BC.VAE_DECODER)
+    from models.ldm.vae_decoder import apply_benchmark_decoder
+    apply_benchmark_decoder(m.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     m.vae.enable_slicing()  # decode one image at a time (512 px batch decodes spill 12 GB VRAM on Windows)
     return m.eval()
 
@@ -88,8 +97,8 @@ def generate(model, split_dir, out_root, direction, targets, files):
     src = os.path.join(split_dir, SRC[direction])
     for p in targets:
         out = os.path.join(out_root, f"{direction}_P{p:g}")
-        if os.path.isdir(out) and all(os.path.exists(os.path.join(out, f)) for f in files):
-            print(f"  [skip] {direction} P{p:g} (complete)", flush=True)
+        if os.path.isdir(out) and not any(stale(os.path.join(out, f), BC.OUTPUT_JPEG_QUALITY) for f in files):
+            print(f"  [skip] {direction} P{p:g} (complete, current format)", flush=True)
             continue
         if os.path.isdir(out):
             shutil.rmtree(out)  # partial folder from an interrupted run: regenerate the target whole (same seed)
@@ -155,12 +164,14 @@ def score(split, split_dir, out_root, files_by_dir, B, stats_dir):
             f_a, se_a = fid_se(out, files, real_all)
             rows.append({"direction": direction, "target_P": p, "selected": p == (BC.V16_AGING_P if direction == "aging"
                                                                                  else BC.V16_REJUV_P),
+                         "preregistered_grid": p in PREREG[direction],
                          "n": len(files), "dP_indep": fmt(*a[:3]), "dP_v35": fmt(*b[:3]),
                          "target_class_pct": round(float(tgt.mean() * 100), 1),
                          "FID_vs_target_class": f"{f_t:.2f} (SE {se_t:.2f})", "FID_vs_all_MSC": f"{f_a:.2f} (SE {se_a:.2f})"})
             print(rows[-1], flush=True)
-        c = np.stack(clock, 1)  # (cells, targets)
-        x = np.asarray(GRID[direction], dtype=float)
+        keep = [p in PREREG[direction] for p in GRID[direction]]  # slope on the pre-registered grid only
+        c = np.stack(clock, 1)[:, keep]  # (cells, targets)
+        x = np.asarray(PREREG[direction], dtype=float)
         sl = ((c - c.mean(1, keepdims=True)) * (x - x.mean())).sum(1) / ((x - x.mean()) ** 2).sum()
         q = cluster_boot(lambda i: sl[i].mean(), groups, B, np.random.default_rng(0))
         slopes[direction] = fmt(*q[:3])
@@ -168,7 +179,8 @@ def score(split, split_dir, out_root, files_by_dir, B, stats_dir):
     os.makedirs(stats_dir, exist_ok=True)
     base = os.path.join(stats_dir, f"v16_dose_response_{split}")
     df.to_csv(base + ".csv", index=False)
-    json.dump({"grid": GRID, "slope_indep_clock_per_target_passage": slopes, "decoder": BC.VAE_DECODER,
+    json.dump({"grid": GRID, "preregistered_grid": PREREG, "slope_indep_clock_per_target_passage": slopes,
+               "decoder": BC.VAE_DECODER,
                "jpeg_quality": BC.OUTPUT_JPEG_QUALITY, "rows": rows}, open(base + ".json", "w"), indent=2, default=str)
     with open(base + ".md", "w", encoding="utf-8") as fh:
         fh.write(f"# LDM v16 dose-response ({split}; pre-registered grid, PROJE_GUNLUGU 12.21; nothing selected)\n\n"

@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -227,6 +228,210 @@ def ablation_noprior_train():
                                                   "--label_scheme", scheme])
 
 
+# ---- q95 final round (PROJE_GUNLUGU 12.26; written 4 Dec 2026, before any q95 result) --------------------------
+# User decision: every output is saved as JPEG q95 (the real crops' own format), and the val selections of all models
+# are redone ONCE with the final output path (q95 + the decoder chosen by pilot A), with the same rule, candidates and
+# order as before. q95 picks are primary; the q75 picks are reported as sensitivity. Nothing is tuned on test.
+GEN = os.path.join(ROOT, "results", "generated")
+ARCHIVE_Q75 = os.path.join(ROOT, "results", "archive", "q75_round_20261204")
+Q75_MOVE = ["generated/cut_sweep", "generated/cyclegan_v2_sweep", "generated/cut_seed_sweep",
+            "generated/cyclegan_seed_sweep", "generated/seed_sweep", "generated/ldm_val_sweep_matched",
+            "generated/ldm_val_sweep_v16_target_selected", "generated/v16_target_val_sweep",
+            "generated/identity_control", "v16_stage2_evaluation", "diagnostics_v16_val", "selection_1se"]
+Q75_NO_COPY = {"archive", "pipeline_state", "vae_decoder_pilot", "generated/ldm", "generated/vae_decoder_pilot",
+               "generated/v16_dose_response"}
+SWEEP_LDM = "src/inference/ldm/sweep_ldm_val.py"
+
+
+def _set_config(pairs):
+    """Write values into src/benchmark_config.py (one regex per line; git diff shows the change) and reload it."""
+    import importlib
+    path = os.path.join(ROOT, "src", "benchmark_config.py")
+    s = open(path, encoding="utf-8").read()
+    for pat, new in pairs:
+        s, n = re.subn(pat, lambda m, new=new: new, s, count=1, flags=re.M)
+        assert n == 1, pat
+    open(path, "w", encoding="utf-8").write(s)
+    importlib.reload(BC)
+
+
+def decoder_freeze():
+    """Pre-registered (12.17): the decision of decoder pilot A alone sets the decoder of every later output."""
+    dec = json.load(open(os.path.join(ROOT, "results", "vae_decoder_pilot", "decision.json"), encoding="utf-8"))
+    rel = dec.get("adopted_path")
+    val = f'os.path.join(ROOT, "{rel.replace(os.sep, "/")}")' if rel else "None"
+    _set_config([(r"^VAE_DECODER = .*$",
+                  f"VAE_DECODER = {val}  # decoder pilot A decision: {dec['adopted']} (set by the pipeline, 12.17)")])
+    print(f"    decoder pilot A adopted: {dec['adopted']} -> VAE_DECODER = {BC.VAE_DECODER}")
+    return BC.VAE_DECODER is None or os.path.exists(BC.VAE_DECODER)
+
+
+def archive_q75_round():
+    """Keep every result of the q75 round (superseded: 'makalede kullanma', except the format-control evidence).
+    Folders the q95 round regenerates are MOVED (resumable scripts would otherwise reuse them); every other result
+    file is COPIED, because the q95 round overwrites it in place. Idempotent (README.md is written last)."""
+    readme = os.path.join(ARCHIVE_Q75, "README.md")
+    if os.path.exists(readme):
+        print("    already archived")
+        return True
+    res = os.path.join(ROOT, "results")
+    os.makedirs(ARCHIVE_Q75, exist_ok=True)
+    moved, copied = [], []
+    for rel in Q75_MOVE:
+        src = os.path.join(res, *rel.split("/"))
+        if os.path.exists(src):
+            dst = os.path.join(ARCHIVE_Q75, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            moved.append(rel)
+
+    def walk(rel):
+        for name in sorted(os.listdir(os.path.join(res, *rel.split("/")) if rel else res)):
+            r = f"{rel}/{name}" if rel else name
+            if r in Q75_NO_COPY or name.startswith("_"):
+                continue
+            src, dst = os.path.join(res, *r.split("/")), os.path.join(ARCHIVE_Q75, *r.split("/"))
+            if os.path.isdir(src) and r == "generated":
+                walk(r)
+                continue
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+            copied.append(r)
+
+    walk("")
+    with open(readme, "w", encoding="utf-8") as f:
+        f.write("# q75 round (archived 4 Dec 2026 onwards by the pipeline step archive_q75_round)\n\n"
+                "Every generated image in these results was saved with torchvision save_image as .jpg = PIL JPEG "
+                "quality 75, while the real crops are PIL quality 95 (PROJE_GUNLUGU 12.19). User decision (12.26): the "
+                "final round saves every output as q95 and redoes the val selections once with the final output path. "
+                "These results are SUPERSEDED: do not use them in the paper, except the q75 file-format control "
+                "(diagnostics_v16_val/jpeg_format_control.*) and the q75 picks as a selection sensitivity table.\n\n"
+                f"Moved (regenerated by the q95 round): {moved}\n\nCopied (overwritten in place by the q95 round): "
+                f"{copied}\n")
+    print(f"    moved {len(moved)} folders, copied {len(copied)} entries -> {ARCHIVE_Q75}")
+    return True
+
+
+def q95_vram_gate():
+    """Before the q95 round: one val batch (batch 8, as in every LDM sweep/test) of v12 and of v16, alone on the GPU.
+    The decoder swap and the JPEG quality do not change the GPU work; this measures it anyway (CLAUDE.md rule)."""
+    return _vram_gate("q95_vram_gate", [[PY, "-u", SWEEP_LDM, "--smoke", "--families", "ldm_v12"],
+                                        [PY, "-u", SWEEP_LDM, "--smoke", "--families", "ldm_v16"]])
+
+
+def _best_targets(ckpt_tag):
+    p = os.path.join(GEN, "v16_target_val_sweep", f"v16_target_sweep_{ckpt_tag}.json")
+    return json.load(open(p, encoding="utf-8"))["best_target_passage"]
+
+
+def q95_v16_target_freeze():
+    t = _best_targets("best_model_v16_stage2_msc")
+    print(f"    v16 targets (1-SE, val, q95): {t}")
+    if None in (t.get("aging"), t.get("rejuv")):
+        print("    [STOP] no admissible v16 target")
+        return False
+    _set_config([(r"^V16_AGING_P = .*$", f"V16_AGING_P = {float(t['aging'])}"),
+                 (r"^V16_REJUV_P = .*$", f"V16_REJUV_P = {float(t['rejuv'])}")])
+    return True
+
+
+def q95_v16_epoch_val():
+    return _run_logged("q95_v16_epoch_val", [PY, "-u", SWEEP_LDM, "--families", "ldm_v16", "--v16_aging_p",
+                                             str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
+                                             "--out_name", "ldm_val_sweep_v16_target_selected"])
+
+
+def q95_noprior_target_freeze():
+    t = _best_targets("best_model_v16_stage2_msc_noprior")
+    print(f"    no-prior targets (1-SE, val, q95): {t}")
+    if None in (t.get("aging"), t.get("rejuv")):
+        print("    [STOP] no admissible no-prior target")
+        return False
+    _set_config([(r"^NOPRIOR_AGING_P = .*$", f"NOPRIOR_AGING_P = {float(t['aging'])}"),
+                 (r"^NOPRIOR_REJUV_P = .*$", f"NOPRIOR_REJUV_P = {float(t['rejuv'])}")])
+    return True
+
+
+def q95_noprior_epoch_val():
+    return _run_logged("q95_noprior_epoch_val", [PY, "-u", SWEEP_LDM, "--families", "ldm_v16_noprior",
+                                                 "--v16_aging_p", str(BC.NOPRIOR_AGING_P), "--v16_rejuv_p",
+                                                 str(BC.NOPRIOR_REJUV_P),
+                                                 "--out_name", "ldm_val_sweep_noprior_target_selected"])
+
+
+def q95_noprior_freeze():
+    d = json.load(open(os.path.join(GEN, "ldm_val_sweep_noprior_target_selected", "ldm_val_sweep_metrics.json"),
+                       encoding="utf-8"))
+    ep = d["best_epoch"].get("ldm_v16_noprior")
+    if ep is None:
+        print("    [STOP] no admissible no-prior epoch")
+        return False
+    ck = next(r["ckpt"] for r in d["results"] if r["model"] == "ldm_v16_noprior" and int(r["epoch"]) == int(ep))
+    _set_config([(r"^NOPRIOR_EPOCH = .*$", f"NOPRIOR_EPOCH = {int(ep)}"),
+                 (r"^NOPRIOR_CKPT = .*$", f'NOPRIOR_CKPT = os.path.join(_CK, "{ck}")')])
+    print(f"    no-prior: epoch {BC.NOPRIOR_EPOCH} ({ck}), targets {BC.NOPRIOR_AGING_P} / {BC.NOPRIOR_REJUV_P}")
+    return os.path.exists(BC.NOPRIOR_CKPT)
+
+
+Q95_AUDIT = ["generated/cut_sweep", "generated/cyclegan_v2_sweep", "generated/cut_seed_sweep",
+             "generated/cyclegan_seed_sweep", "generated/seed_sweep", "generated/ldm_val_sweep_matched",
+             "generated/ldm_val_sweep_v16_target_selected", "generated/ldm_val_sweep_noprior_target_selected",
+             "generated/v16_target_val_sweep", "generated/identity_control", "v16_stage2_evaluation",
+             "diagnostics_v16_val"]
+
+
+def q95_format_audit():
+    """Every generated JPEG of the q95 round must carry PIL's q95 tables (a stale q75 file would stop the run)."""
+    from src.utils.image_io import jpeg_quality_matches
+    n, bad = 0, []
+    for rel in Q95_AUDIT:
+        for dp, _, fs in os.walk(os.path.join(ROOT, "results", *rel.split("/"))):
+            for f in fs:
+                if f.lower().endswith((".jpg", ".jpeg")):
+                    n += 1
+                    if not jpeg_quality_matches(os.path.join(dp, f), BC.OUTPUT_JPEG_QUALITY):
+                        bad.append(os.path.join(dp, f))
+    print(f"    format audit: {n} JPEGs checked, {len(bad)} not q{BC.OUTPUT_JPEG_QUALITY}: {bad[:5]}")
+    return n > 0 and not bad
+
+
+def q95_steps(old):
+    """Same commands as the q75 round for everything that is repeated (identical protocol), plus the new steps."""
+    rep = lambda name: (f"q95_{name}", old[name])  # noqa: E731
+    jpeg = [PY, "-u", "src/evaluation/jpeg_format_control.py"]
+    return [
+        ("decoder_freeze", decoder_freeze),
+        ("archive_q75_round", archive_q75_round),
+        ("q95_vram_gate", q95_vram_gate),
+        ("q95_jpeg_control_q75", jpeg + ["--quality", "75"]),  # supplementary evidence (same code, regenerated)
+        ("q95_jpeg_control_q95", jpeg + ["--quality", "95"]),
+        # -- val selection, once, final output path (q95 + adopted decoder); same order as the q75 round
+        rep("cut_val_sweep_fp32"), rep("cyclegan_val_sweep_fp32"), rep("cut_select_1se"), rep("cyclegan_select_1se"),
+        rep("ldm_val_sweep_matched"), rep("diagnose_v16_val"), rep("v16_target_select_val"),
+        rep("v16_target_select_1se"),
+        ("q95_v16_target_freeze", q95_v16_target_freeze),
+        ("q95_v16_epoch_val", q95_v16_epoch_val),
+        ("q95_check_ldm_selection", check_ldm_selection),  # freezes the v12 / v16 epochs into benchmark_config
+        ("q95_noprior_target_val", SWEEP_T + ["--ckpt", "best_model_v16_stage2_msc_noprior.pt",
+                                              "--sens_name", "v16 no-prior target passage"]),
+        ("q95_noprior_target_freeze", q95_noprior_target_freeze),
+        ("q95_noprior_epoch_val", q95_noprior_epoch_val),
+        ("q95_noprior_freeze", q95_noprior_freeze),
+        # -- test round (same commands as before; outputs regenerate because the q75 folders were archived)
+        rep("gan_5seed_test_fp32"), rep("ldm_5seed_test_v12"), rep("ldm_5seed_test_v16"),
+        ("q95_ldm_5seed_test_noprior", [PY, "-u", LDM5, "--phase", "noprior"]),
+        rep("ldm_traj_controls_v16"), rep("trajectory_stats_v16"), rep("identity_control"),
+        rep("mrcnn_cyclegan_fp32"), rep("mrcnn_cut_fp32"), rep("mrcnn_ldm_v12"), rep("mrcnn_ldm_v16"),
+        rep("table4_3"), rep("shield1"), rep("shield2"), rep("shield3"), rep("shield4"), rep("shield_panels"),
+        rep("fov_morphometry"), rep("image_level_stats"), rep("judge_gold_only_eval"),
+        ("q95_noprior_stats", [PY, "-u", "src/evaluation/ablation_noprior_stats.py"]),
+        ("q95_format_audit", q95_format_audit),
+    ]
+
+
 V16_SEL = ["--families", "ldm_v16", "--v16_aging_p", str(BC.V16_AGING_P), "--v16_rejuv_p", str(BC.V16_REJUV_P),
            "--out_name", "ldm_val_sweep_v16_target_selected"]
 LDM5 = "src/inference/ldm/eval_v12_v16_5seed_paired.py"
@@ -290,8 +495,9 @@ STEPS = [
     ("decoder_select_gan", DEC_EVAL + ["select", "--variant", "gan"]),
     ("decoder_decide", DEC_EVAL + ["decide"]),
     ("decoder_downstream_val", DEC_EVAL + ["downstream"]),  # secondary: does the decoder change v12/v16 val dP?
-    # ---- final round (12.19 / 12.21): uses benchmark_config.VAE_DECODER and OUTPUT_JPEG_QUALITY.
-    # v16_dose_response_test is held (.hold) until the decoder and output-format decisions are made.
+]
+# ---- final round (12.19 / 12.21 / 12.26): decoder decision -> q95 val selection -> q95 test round -> dose-response.
+STEPS += q95_steps(dict(STEPS)) + [
     ("v16_dose_response_vram_gate", v16_dose_response_vram_gate),
     ("v16_dose_response_test", [PY, "-u", DOSE]),  # pre-registered grid, nothing selected; resumable per target
 ]

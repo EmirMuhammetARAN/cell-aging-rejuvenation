@@ -23,6 +23,8 @@ root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(curre
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+from src.benchmark_config import OUTPUT_JPEG_QUALITY  # noqa: E402  (12.26: q95 = the real crops' format)
+from src.utils.image_io import save_jpeg, stale  # noqa: E402
 from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages
 from models.cyclegan.cyclegan_gan_model import CycleGANModel
@@ -159,8 +161,8 @@ def main():
         os.makedirs(aging_dir, exist_ok=True)
         os.makedirs(reju_dir, exist_ok=True)
 
-        pending_a = [f for f in young_files if args.force or not os.path.exists(os.path.join(aging_dir, f))]
-        pending_r = [f for f in senes_files if args.force or not os.path.exists(os.path.join(reju_dir, f))]
+        pending_a = [f for f in young_files if args.force or stale(os.path.join(aging_dir, f), OUTPUT_JPEG_QUALITY)]
+        pending_r = [f for f in senes_files if args.force or stale(os.path.join(reju_dir, f), OUTPUT_JPEG_QUALITY)]
 
         if pending_a or pending_r:
             model = CycleGANModel(GeneratorResNet, Discriminator, device, use_lpips=False)
@@ -179,7 +181,7 @@ def main():
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_AB(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(os.path.join(aging_dir, img_name))
+                save_jpeg(fake, os.path.join(aging_dir, img_name), OUTPUT_JPEG_QUALITY)
 
             for img_name in tqdm(pending_r, desc=f"Ep{epoch} reju", leave=False):
                 img = transform_gen(Image.open(os.path.join(eval_senes_dir, img_name)).convert("RGB"))
@@ -188,7 +190,7 @@ def main():
                     with torch.amp.autocast("cuda", enabled=GAN_INFERENCE_AMP):
                         fake = model.G_BA(img)
                 fake = (fake.squeeze(0).cpu().float() * 0.5 + 0.5).clamp(0, 1)
-                transforms.ToPILImage()(fake).save(os.path.join(reju_dir, img_name))
+                save_jpeg(fake, os.path.join(reju_dir, img_name), OUTPUT_JPEG_QUALITY)
 
             del model, checkpoint
             if torch.cuda.is_available():

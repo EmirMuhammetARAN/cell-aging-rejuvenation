@@ -24,6 +24,9 @@ decide (adoption; val, paired with D0):
   Secondary (reported, not decisive): PassageClock v3.5 bias, FD_DINOv2, PSNR, LPIPS.
   Secondary control row 'jpeg75_only' (added 3 Dec, before any result): real crops re-saved as JPEG q75 like all
   generated outputs, no VAE -> the share of the bias that comes from the file format, not the decoder.
+  Output format (user decision 4 Dec, before any decoder result, PROJE_GUNLUGU 12.26): every image written here uses
+  benchmark_config.OUTPUT_JPEG_QUALITY (95 = the real crops' own format); row 'jpeg95_only' (real crops re-saved at
+  q95, no VAE) is the format-only baseline for that, 'jpeg75_only' is kept to show the old format's effect.
 
 downstream (secondary, reported): LDM v12 and v16 val translations with the frozen benchmark settings
 (src/benchmark_config.py); the final latents of each translation are captured once and decoded by D0, D1 and D2,
@@ -49,13 +52,14 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import functional as TF
-from torchvision.utils import save_image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from models.ldm.vae_decoder import build_vae  # noqa: E402
+from src import benchmark_config as BC  # noqa: E402
+from src.utils.image_io import jpeg_quality_matches, save_jpeg  # noqa: E402
 from src.evaluation.selection_1se import K_SENS, Pair, fid_and_se, list_imgs, select, source_image  # noqa: E402
 from src.evaluation.image_level_stats_v5 import (  # noqa: E402
     CLS_CKPT, IMNET_MEAN, IMNET_STD, Scorers, cluster_boot, fmt, frechet, to_md,
@@ -68,6 +72,7 @@ CKPT_ROOT = os.path.join(ROOT, "checkpoints", "vae_decoder")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED, BS = 2026, 4  # BS 4 + VAE slicing + empty_cache: 512 px decodes above that spill 12 GB VRAM (WDDM)
 VARIANTS = ("l1lpips", "gan")  # order = tie-break preference (simpler arm first)
+Q = int(BC.OUTPUT_JPEG_QUALITY)  # JPEG quality of every image written here (12.26)
 CLASSES = ("young", "senescent")
 ACC_FLOOR_ALL, ACC_FLOOR_CLASS = 75.0, 60.0
 _DBG = os.environ.get("VAE_PILOT_DEBUG_DIR")  # debug only (CPU code test): redirect inputs/outputs to a scratch tree
@@ -121,8 +126,12 @@ def val_latents(items=None, path=None):
     return lat
 
 
-def _complete(out, items):
-    return all(os.path.exists(os.path.join(out, c, f)) for c, f in items)
+def _complete(out, items, quality=None):
+    """All files present AND written in the expected JPEG format (an old-format folder is regenerated, never reused)."""
+    if not all(os.path.exists(os.path.join(out, c, f)) for c, f in items):
+        return False
+    c, f = items[0]
+    return jpeg_quality_matches(os.path.join(out, c, f), Q if quality is None else quality)
 
 
 @torch.no_grad()
@@ -143,7 +152,7 @@ def recon(tag, decoder_path, items=None, lat=None):
         y = vae.decode(lat[i:i + BS].to(DEVICE)).sample
         y = ((y.clamp(-1, 1) + 1) / 2).float().cpu()
         for (c, f), im in zip(items[i:i + BS], y):
-            save_image(im, os.path.join(out, c, f))
+            save_jpeg(im, os.path.join(out, c, f), Q)
         del y
         free()
     del vae
@@ -152,18 +161,19 @@ def recon(tag, decoder_path, items=None, lat=None):
     return out
 
 
-def jpeg_only(items=None):
-    """Secondary control (added 3 Dec, before any decoder result): the real val crops re-saved exactly like every
-    generated output (torchvision save_image -> .jpg = JPEG quality 75; the real crops are JPEG quality ~95), no VAE.
-    Shows how much of the 'regeneration bias' is the output file format rather than the decoder."""
+def jpeg_only(items=None, quality=75):
+    """Secondary control (added 3 Dec, before any decoder result): the real val crops re-saved as JPEG `quality`
+    exactly like a generated output, no VAE. q75 = the old output format (torchvision save_image default); q95 = the
+    real crops' own format, used for every output since 4 Dec (12.26). Shows how much of the 'regeneration bias' is
+    the output file format rather than the decoder."""
     items = items or val_items()
-    out = os.path.join(GEN, "jpeg75_only")
-    if _complete(out, items):
+    out = os.path.join(GEN, f"jpeg{int(quality)}_only")
+    if _complete(out, items, quality):
         return out
     for c in CLASSES:
         os.makedirs(os.path.join(out, c), exist_ok=True)
     for c, f in items:
-        save_image(TF.to_tensor(Image.open(os.path.join(VAL, c, f)).convert("RGB")), os.path.join(out, c, f))
+        save_jpeg(TF.to_tensor(Image.open(os.path.join(VAL, c, f)).convert("RGB")), os.path.join(out, c, f), quality)
     return out
 
 
@@ -225,7 +235,7 @@ def cmd_select(variant):
     main = picks["k1"]
     rec = {"variant": variant, "rule": f"admissible: kept >= {ACC_FLOOR_ALL:g} and each class >= {ACC_FLOOR_CLASS:g}; "
                                        "1-SE on mean rFID (jackknife over source images); highest kept accuracy",
-           "candidates": cands, "picks": picks, "selected_step": main,
+           "candidates": cands, "picks": picks, "selected_step": main, "jpeg_quality": Q,
            "selected_path": next((c["path"] for c in cands if c["id"] == main), None)}
     os.makedirs(OUT, exist_ok=True)
     json.dump(rec, open(os.path.join(OUT, f"select_{variant}.json"), "w"), indent=2)
@@ -271,7 +281,10 @@ def cmd_decide(B):
     items = val_items()
     groups = [source_image(f) for _, f in items]
     is_y = np.array([c == "young" for c, _ in items])
-    roots, sel = {"jpeg75_only": jpeg_only(items), "orig": recon("orig", None, items)}, {}
+    roots, sel = {"jpeg75_only": jpeg_only(items, 75)}, {}
+    if Q != 75:
+        roots[f"jpeg{Q}_only"] = jpeg_only(items, Q)
+    roots["orig"] = recon("orig", None, items)
     for v in VARIANTS:
         sel[v] = json.load(open(os.path.join(OUT, f"select_{v}.json"), encoding="utf-8"))
         if sel[v]["selected_step"] is not None:
@@ -321,7 +334,7 @@ def cmd_decide(B):
                    "1_bias_reduced": c1, "2_rfid_not_worse": c2, "3_kept_not_worse": c3, "pass": c1 and c2 and c3}
         if crit[v]["pass"] and (best is None or r[0] > crit[best]["R_bias_reduction"][0]):
             best = v
-    dec = {"B": B, "n_crops": len(items), "n_source_images": len(set(groups)),
+    dec = {"B": B, "n_crops": len(items), "n_source_images": len(set(groups)), "jpeg_quality": Q,
            "selected_steps": {v: sel[v]["selected_step"] for v in VARIANTS}, "stats": stats, "criteria": crit,
            "adopted": best or "orig",
            "adopted_path": sel[best]["selected_path"] if best else None}
@@ -330,7 +343,8 @@ def cmd_decide(B):
     crows = [{"arm": v, **{k: (fmt(*x) if isinstance(x, list) else x) for k, x in c.items()}} for v, c in crit.items()]
     with open(os.path.join(OUT, "decision.md"), "w", encoding="utf-8") as f:
         f.write("# Decoder pilot A: pre-registered decision (val only)\n\n"
-                "Shift = clock(recon) - clock(real), mean [95% cluster-bootstrap CI]; ideal 0.\n\n"
+                f"Shift = clock(recon) - clock(real), mean [95% cluster-bootstrap CI]; ideal 0. "
+                f"All reconstructions saved as JPEG q{Q} (real crops: q95).\n\n"
                 f"{to_md(pd.DataFrame(rows))}\n\n## Criteria\n\n{to_md(pd.DataFrame(crows))}\n\n"
                 f"**Adopted decoder: {dec['adopted']}**\n")
     pc = pd.DataFrame({"cls": [c for c, _ in items], "file": [f for _, f in items], "source_image": groups,
@@ -403,7 +417,8 @@ def capture_latents(model, name, direction, files, src_cls, limit=None):
 
 @torch.no_grad()
 def decode_to(lat, scale, files, out, decoder_path):
-    if os.path.isdir(out) and all(os.path.exists(os.path.join(out, f)) for f in files):
+    if (os.path.isdir(out) and all(os.path.exists(os.path.join(out, f)) for f in files)
+            and jpeg_quality_matches(os.path.join(out, files[0]), Q)):
         return out
     os.makedirs(out, exist_ok=True)
     vae = build_vae(DEVICE, decoder_path)
@@ -411,7 +426,7 @@ def decode_to(lat, scale, files, out, decoder_path):
     for i in range(0, len(files), BS):
         y = vae.decode(lat[i:i + BS].to(DEVICE) / scale).sample
         for f, im in zip(files[i:i + BS], ((y.clamp(-1, 1) + 1) / 2).float().cpu()):
-            save_image(im, os.path.join(out, f))
+            save_jpeg(im, os.path.join(out, f), Q)
         del y
         free()
     del vae
@@ -469,7 +484,8 @@ def cmd_downstream(B):
     with open(os.path.join(OUT, "downstream.md"), "w", encoding="utf-8") as f:
         f.write("# Decoder pilot A, secondary: benchmark translations on val decoded by each decoder\n\n"
                 "Same captured latents for every decoder (paired). dP = independent clock, output - input; "
-                f"adopted decoder (decision.json): **{dec['adopted']}**. Reported, not used for any decision.\n\n"
+                f"adopted decoder (decision.json): **{dec['adopted']}**. Outputs saved as JPEG q{Q}. "
+                "Reported, not used for any decision.\n\n"
                 + to_md(df) + "\n")
 
 

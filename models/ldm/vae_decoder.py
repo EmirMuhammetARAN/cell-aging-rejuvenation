@@ -34,3 +34,14 @@ def build_vae(device, decoder_path=None):
         load_decoder(vae, decoder_path)
     vae.requires_grad_(False)
     return vae.to(device).eval()
+
+
+def apply_benchmark_decoder(vae):
+    """Swap the adopted decoder into `vae` for final-round outputs (val selection stage, test round, controls).
+
+    benchmark_config.VAE_DECODER is set only by the pre-registered decision of decoder pilot A (PROJE_GUNLUGU 12.17);
+    while it is None this is a no-op. Returns the decoder path used (None = original SD VAE decoder)."""
+    from src import benchmark_config as BC
+    if BC.VAE_DECODER:
+        load_decoder(vae, BC.VAE_DECODER)
+    return BC.VAE_DECODER

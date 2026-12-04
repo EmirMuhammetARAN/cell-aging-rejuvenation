@@ -22,7 +22,6 @@ import pandas as pd
 import torch
 from PIL import Image
 from torchvision import transforms
-from torchvision.utils import save_image
 
 current_file = os.path.abspath(__file__)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
@@ -32,6 +31,9 @@ if ROOT not in sys.path:
 from models.ldm.model_lpips import CellLDM
 from models.ldm.model_v16 import CELL_MSC, CellLDM_v16
 from src.evaluation.image_level_stats_v5 import Scorers, kid, list_imgs, to_md, DEVICE
+from models.ldm.vae_decoder import apply_benchmark_decoder
+from src.benchmark_config import OUTPUT_JPEG_QUALITY  # 12.26: q95 = the real crops' format
+from src.utils.image_io import jpeg_quality_matches, save_jpeg
 
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
@@ -52,12 +54,14 @@ def load_v12():
     if w.shape[0] == 2:
         sd["class_embedding.weight"] = torch.cat([w, torch.zeros(1, w.shape[1])], dim=0)
     m.unet.load_state_dict(sd)
+    apply_benchmark_decoder(m.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     return m.eval()
 
 
 def load_v16(name):
     m = CellLDM_v16().to(DEVICE)
     m.load_state_dicts(torch.load(os.path.join(CK, name), map_location="cpu"))
+    apply_benchmark_decoder(m.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     return m.eval()
 
 
@@ -65,15 +69,16 @@ def load_v16(name):
 def run(tag, src_cls, fn):
     out = os.path.join(OUT, tag)
     files = list_imgs(os.path.join(VAL, src_cls))
-    if os.path.isdir(out) and len(list_imgs(out)) == len(files):
-        return out
+    if (os.path.isdir(out) and len(list_imgs(out)) == len(files)
+            and jpeg_quality_matches(os.path.join(out, files[0]), OUTPUT_JPEG_QUALITY)):
+        return out  # complete and in the current output format (an old q75 folder is regenerated)
     os.makedirs(out, exist_ok=True)
     torch.manual_seed(SEED); torch.cuda.manual_seed_all(SEED); np.random.seed(SEED)
     for i in range(0, len(files), BS):
         bx = torch.stack([NORM(Image.open(os.path.join(VAL, src_cls, f)).convert("RGB")) for f in files[i:i + BS]]).to(DEVICE)
         y = fn(bx)
         for f, im in zip(files[i:i + BS], y.float().cpu().clamp(0, 1)):
-            save_image(im, os.path.join(out, f))
+            save_jpeg(im, os.path.join(out, f), OUTPUT_JPEG_QUALITY)
         del bx, y
         torch.cuda.empty_cache()
     torch.cuda.empty_cache()  # 512px val crops: release cached blocks, otherwise WDDM spills VRAM to system RAM (~50x slower)

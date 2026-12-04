@@ -60,6 +60,8 @@ def main():
     ap.add_argument("--ckpt", default="best_model_v16_stage2_msc.pt")
     ap.add_argument("--label_scheme", default="legacy", choices=LABEL_SCHEMES,
                     help="label scheme the checkpoint was trained with; sets the target grid")
+    ap.add_argument("--sens_name", default="v16 target passage",
+                    help="key in selection_sensitivity.json (the no-prior ablation uses its own key)")
     ap.add_argument("--no_sensitivity", action="store_true",
                     help="pilot runs: do not write into the paper's selection_sensitivity.json")
     args = ap.parse_args()
@@ -99,9 +101,11 @@ def main():
         print(rows[-1], flush=True)
     best, picks = S1.target_selection(rows, lambda r: os.path.join(dg.OUT, f"{r['direction']}_P{r['target_P']:g}"))
     if not args.no_sensitivity:
-        S1.write_sensitivity("v16 target passage", picks)
+        S1.write_sensitivity(args.sens_name, picks)
     df = pd.DataFrame(rows)
+    from src import benchmark_config as BC
     res = {"split": "val", "ckpt": args.ckpt, "label_scheme": args.label_scheme,
+           "jpeg_quality": BC.OUTPUT_JPEG_QUALITY, "decoder": BC.VAE_DECODER,
            "grids": {"aging": aging_grid, "rejuv": rejuv_grid}, "selection_rule": RULE, "best_target_passage": best,
            "best_target_passage_0se": {k: v["k0"] for k, v in picks.items()},
            "best_target_passage_2se": {k: v["k2"] for k, v in picks.items()}, "results": rows}

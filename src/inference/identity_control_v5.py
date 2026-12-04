@@ -28,7 +28,6 @@ import pandas as pd
 import torch
 from PIL import Image
 from torchvision import transforms
-from torchvision.utils import save_image
 
 current_file = os.path.abspath(__file__)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
@@ -53,6 +52,9 @@ SEED = 2026
 BS = 8
 DDIM = 100
 from src.benchmark_config import V12_CKPT, V16_CKPT, V16_AGING_P, V16_REJUV_P
+from src.benchmark_config import OUTPUT_JPEG_QUALITY  # 12.26: q95 = the real crops' format
+from models.ldm.vae_decoder import apply_benchmark_decoder
+from src.utils.image_io import save_jpeg
 
 AGING = dict(strength=0.75, cfg=4.0, v12_label=1, v16_p=V16_AGING_P)
 REJUV = dict(strength=0.65, cfg=3.5, v12_label=0, v16_p=V16_REJUV_P)
@@ -84,7 +86,7 @@ def run_gan(name, g_aging, g_rejuv, norm):
         files, xs = load_dir(os.path.join(TEST, src), norm)
         for f, x in zip(files, xs):
             y = gen(x.unsqueeze(0).to(DEVICE))
-            save_image((y.squeeze(0).float().cpu() * 0.5 + 0.5).clamp(0, 1), os.path.join(out, f))
+            save_jpeg((y.squeeze(0).float().cpu() * 0.5 + 0.5).clamp(0, 1), os.path.join(out, f), OUTPUT_JPEG_QUALITY)
         print(f"  [{name}] {tag}: {len(files)}")
 
 
@@ -106,7 +108,7 @@ def run_ldm(name, model, norm):
                                     cell_type=CELL_MSC, strength=p["strength"], num_steps=DDIM,
                                     guidance_scale=p["cfg"], use_ema=True)
             for f, im in zip(files[i:i + BS], y.float().cpu().clamp(0, 1)):
-                save_image(im, os.path.join(out, f))
+                save_jpeg(im, os.path.join(out, f), OUTPUT_JPEG_QUALITY)
             del bx, y
             torch.cuda.empty_cache()  # 512px crops: avoid WDDM VRAM spill to system RAM (does not change outputs)
         print(f"  [{name}] {tag}: {len(files)}")
@@ -138,6 +140,7 @@ def generate():
     if w.shape[0] == 2:
         sd["class_embedding.weight"] = torch.cat([w, torch.zeros(1, w.shape[1])], dim=0)
     v12.unet.load_state_dict(sd)
+    apply_benchmark_decoder(v12.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     v12.vae.enable_slicing()  # decode one image at a time, as in the benchmark (512px batch-8 decode spills 12 GB VRAM)
     v12.eval()
     run_ldm("LDM_v12", v12, norm)
@@ -146,6 +149,7 @@ def generate():
 
     v16 = CellLDM_v16().to(DEVICE)
     v16.load_state_dicts(torch.load(V16_CKPT, map_location="cpu"))
+    apply_benchmark_decoder(v16.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     v16.vae.enable_slicing()  # same as the benchmark trajectories (avoids WDDM VRAM spill)
     v16.eval()
     run_ldm("LDM_v16", v16, norm)

@@ -47,7 +47,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from torchvision.transforms import functional as TF
-from torchvision.utils import save_image
+from torchvision.utils import save_image  # montage figure only (PNG)
 from pytorch_fid import fid_score
 import matplotlib
 matplotlib.use('Agg')
@@ -58,6 +58,9 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 from models.ldm.model_v16 import CellLDM_v16, CELL_MSC
+from models.ldm.vae_decoder import apply_benchmark_decoder
+from src import benchmark_config as BC
+from src.utils.image_io import save_jpeg, stale
 from models.classifier.classifier import Classifier
 from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_clock, predict_passages as clock_predict_passages
 
@@ -275,6 +278,8 @@ def run_trajectory(direction, args):
         'max_passage': args.max_passage,
         'step_params': {str(k): {'strength': float(v[0]), 'cfg': float(v[1])} for k, v in step_params.items()},
         'n_total': n_total,
+        'jpeg_quality': BC.OUTPUT_JPEG_QUALITY,  # 12.26: q95 = the real crops' format
+        'decoder': BC.VAE_DECODER,  # adopted decoder of pilot A (None = original SD VAE decoder)
     }
     with open(os.path.join(out_base, 'manifest.json'), 'w', encoding='utf-8') as mf:
         json.dump(manifest_data, mf, indent=2)
@@ -294,6 +299,7 @@ def run_trajectory(direction, args):
         model = CellLDM_v16().to(dev)
         model.load_state_dicts(ckpt_meta)
         del ckpt_meta
+        apply_benchmark_decoder(model.vae)  # no-op while benchmark_config.VAE_DECODER is None
         model.eval()
         # Same as the v12 generator: decode one image at a time. 512px batch-8 decoding otherwise
         # exceeds 12 GB VRAM and Windows spills to system RAM (~30x slower batches).
@@ -323,8 +329,8 @@ def run_trajectory(direction, args):
             b_tensors = torch.stack(real_input_tensors[b_slice])
             current_bs = len(b_paths)
 
-            batch_already_done = all(
-                os.path.exists(os.path.join(step_dirs[s], os.path.basename(p)))
+            batch_already_done = not any(
+                stale(os.path.join(step_dirs[s], os.path.basename(p)), BC.OUTPUT_JPEG_QUALITY)
                 for s in range(1, args.n_steps + 1)
                 for p in b_paths
             )
@@ -371,7 +377,7 @@ def run_trajectory(direction, args):
 
                     for k, img_t in enumerate(out_cpu):
                         fname = os.path.basename(b_paths[k])
-                        save_image(img_t, os.path.join(step_dirs[s], fname))
+                        save_jpeg(img_t, os.path.join(step_dirs[s], fname), BC.OUTPUT_JPEG_QUALITY)
 
                     batch_row_imgs.append(out_cpu)
 

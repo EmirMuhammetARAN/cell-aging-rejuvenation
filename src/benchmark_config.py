@@ -30,7 +30,16 @@ DDIM_STEPS = 100
 # Folder names of the regenerated v16 test outputs (seed-specific)
 V16_RUN = "selected_seed{seed}"
 
-# Final-round output settings (PROJE_GUNLUGU 12.17 / 12.19 / 12.21). New final-round scripts read these; the outputs
-# produced so far used the original decoder and torchvision save_image (.jpg = PIL JPEG quality 75).
+# Final-round output settings (PROJE_GUNLUGU 12.17 / 12.19 / 12.21 / 12.26). Every generation script reads these (via
+# src/utils/image_io.save_jpeg and models/ldm/vae_decoder.apply_benchmark_decoder). Outputs made before 4 Dec 2026
+# used the original decoder and torchvision save_image (.jpg = PIL JPEG quality 75): archived, superseded.
 VAE_DECODER = None  # None = original SD VAE decoder; else path of the adopted fine-tuned decoder (decoder pilot A)
-OUTPUT_JPEG_QUALITY = 75  # real crops are PIL quality 95; switch to 95 only by the user's decision (12.19)
+OUTPUT_JPEG_QUALITY = 95  # = the real crops' format (PIL q95); user decision 4 Dec 2026 (PROJE_GUNLUGU 12.26); was 75
+
+# No-prior ablation (v16 Stage 2 without the fibroblast prior, legacy labels; 12.12 / 12.26). Selected on val with the
+# same rule and order as v16 (target sweep on its best-val-loss model -> epoch sweep at those targets) in the pipeline's
+# q95 selection stage, which writes these values; None until then.
+NOPRIOR_EPOCH = None
+NOPRIOR_CKPT = None
+NOPRIOR_AGING_P = None
+NOPRIOR_REJUV_P = None

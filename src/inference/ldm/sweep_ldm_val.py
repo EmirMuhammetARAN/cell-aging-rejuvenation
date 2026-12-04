@@ -29,7 +29,6 @@ import torch.nn.functional as F
 from PIL import Image
 from pytorch_fid import fid_score
 from torchvision import transforms
-from torchvision.utils import save_image
 
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
@@ -42,6 +41,9 @@ from models.classifier.passage_clock import get_default_v3_5_ckpt, load_passage_
 from models.ldm.model_lpips import CellLDM
 from models.ldm.model_v16 import CELL_MSC, CellLDM_v16
 from src.evaluation import selection_1se as S1
+from models.ldm.vae_decoder import apply_benchmark_decoder
+from src import benchmark_config as BC
+from src.utils.image_io import save_jpeg
 
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
@@ -55,6 +57,11 @@ V12_CHECKPOINTS = [
     (275, "checkpoint_v12_v5_data_lpips_epoch_25.pt"),
     (300, "checkpoint_v12_v5_data_lpips_epoch_50.pt"),
 ]
+
+# No-prior ablation (v16 Stage 2 trained from scratch, same recipe/labels; 12.12): same epoch grid as v16.
+V16_NOPRIOR_CHECKPOINTS = [(ep, f"checkpoint_v16_stage2_msc_noprior_epoch_{ep}.pt")
+                           for ep in [15, 30, 45, 60, 75, 90, 105, 120, 135, 150]]
+FAMILIES = ("ldm_v12", "ldm_v16", "ldm_v16_noprior")
 
 V16_CHECKPOINTS = [
     (ep, f"checkpoint_v16_stage2_msc_epoch_{ep}.pt")
@@ -78,6 +85,7 @@ def load_v12_ckpt(ckpt_path: Path, device: str) -> CellLDM:
         w = sd["class_embedding.weight"]
         sd["class_embedding.weight"] = torch.cat([w, torch.zeros(1, w.shape[1], device=w.device)], dim=0)
     model.unet.load_state_dict(sd)
+    apply_benchmark_decoder(model.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     model.vae.enable_slicing()
     model.eval()
     del ckpt
@@ -89,6 +97,7 @@ def load_v16_ckpt(ckpt_path: Path, device: str) -> CellLDM_v16:
     model = CellLDM_v16().to(device)
     ckpt = torch.load(ckpt_path, map_location="cpu")
     model.load_state_dicts(ckpt)
+    apply_benchmark_decoder(model.vae)  # adopted decoder of pilot A (no-op while benchmark_config.VAE_DECODER is None)
     model.vae.enable_slicing()
     model.eval()
     del ckpt
@@ -122,7 +131,8 @@ def evaluate_checkpoint(
     cls_mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
     cls_std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
-    metrics = {"model": family, "epoch": epoch, "ckpt": ckpt_path.name}
+    metrics = {"model": family, "epoch": epoch, "ckpt": ckpt_path.name,
+               "jpeg_quality": BC.OUTPUT_JPEG_QUALITY, "decoder": BC.VAE_DECODER}
 
     for task, src_dir, files, cls_tgt, strength, cfg, v12_lbl, v16_p, ref_dir, in_p_mean in [
         ("aging", young_dir, young_files, 0, 0.75, 4.0, 1, V16_TARGETS["aging"], senes_dir, real_y_p),
@@ -153,7 +163,12 @@ def evaluate_checkpoint(
 
             out_f32 = out_01.float().clamp(0.0, 1.0)
             for idx, fn in enumerate(batch_fns):
-                save_image(out_f32[idx].cpu(), out_dir / fn)
+                save_jpeg(out_f32[idx].cpu(), out_dir / fn, BC.OUTPUT_JPEG_QUALITY)
+            # Score the SAVED files, like the GAN sweeps, the v16 target sweep and the test scoring do (12.26; before,
+            # this LDM sweep scored the in-memory tensor while FID used the saved JPEGs).
+            del out_01, out_f32
+            out_f32 = torch.stack([transforms.ToTensor()(Image.open(out_dir / fn).convert("RGB"))
+                                   for fn in batch_fns]).to(device)
 
             with torch.inference_mode():
                 logits = classifier((out_f32 - cls_mean) / cls_std)
@@ -200,8 +215,9 @@ def save_results(out_dir: Path, records: list[dict], real_y_p: float, real_s_p: 
         "split": "val",
         "selection_rule": S1.rule_text("epoch"),
         "v16_target_passages": dict(V16_TARGETS),
-        "best_epoch": {fam: None for fam in ("ldm_v12", "ldm_v16")},  # filled by the 1-SE step at the end
-        "best_epoch_0se": {fam: select_best_0se(records, fam) for fam in ("ldm_v12", "ldm_v16")},
+        "best_epoch": {fam: None for fam in FAMILIES},  # filled by the 1-SE step at the end
+        "best_epoch_0se": {fam: select_best_0se(records, fam) for fam in FAMILIES},
+        "jpeg_quality": BC.OUTPUT_JPEG_QUALITY, "decoder": BC.VAE_DECODER,
         "real_input_passages": {"young_mean_p": real_y_p, "senescent_mean_p": real_s_p},
         "results": sorted(records, key=lambda r: (r["model"], r["epoch"])),
     }
@@ -225,6 +241,8 @@ def main():
     parser.add_argument("--v16_aging_p", type=float, default=14.5)
     parser.add_argument("--v16_rejuv_p", type=float, default=3.5)
     parser.add_argument("--out_name", default="ldm_val_sweep_matched")
+    parser.add_argument("--smoke", action="store_true",
+                        help="VRAM check: one batch of the first requested family's first checkpoint (scratch output)")
     args = parser.parse_args()
     V16_TARGETS.update(aging=args.v16_aging_p, reju=args.v16_rejuv_p)
 
@@ -252,17 +270,36 @@ def main():
     json_path = out_dir / "ldm_val_sweep_metrics.json"
     records = []
     done_keys = set()
-    if not args.force and json_path.exists():
+    if not args.force and json_path.exists() and not args.smoke:
         old = json.loads(json_path.read_text(encoding="utf-8"))
-        records = old.get("results", [])
+        # resume only records made with the current output format and decoder (old q75 records of the requested
+        # families are re-evaluated; records of other families are kept unchanged, as before)
+        records = [r for r in old.get("results", []) if r["model"] not in args.families
+                   or (r.get("jpeg_quality") == BC.OUTPUT_JPEG_QUALITY and r.get("decoder") == BC.VAE_DECODER)]
         done_keys = {(r["model"], int(r["epoch"])) for r in records}
-        print(f"[*] Resuming: {len(done_keys)} checkpoints already evaluated.", flush=True)
+        print(f"[*] Resuming: {len(done_keys)} checkpoints already evaluated "
+              f"({len(old.get('results', [])) - len(records)} older-format records dropped).", flush=True)
 
-    jobs = [("ldm_v12", ep, BASE_DIR / "checkpoints" / "ldm" / ck) for ep, ck in V12_CHECKPOINTS] + [
-        ("ldm_v16", ep, BASE_DIR / "checkpoints" / "ldm" / ck) for ep, ck in V16_CHECKPOINTS
-    ]
+    ck_dir = BASE_DIR / "checkpoints" / "ldm"
+    jobs = ([("ldm_v12", ep, ck_dir / ck) for ep, ck in V12_CHECKPOINTS]
+            + [("ldm_v16", ep, ck_dir / ck) for ep, ck in V16_CHECKPOINTS]
+            + [("ldm_v16_noprior", ep, ck_dir / ck) for ep, ck in V16_NOPRIOR_CHECKPOINTS])
 
     jobs = [j for j in jobs if j[0] in args.families]
+    if args.smoke:
+        family, ep, ckpt_path = next(j for j in jobs if j[2].exists())
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        t0 = time.time()
+        bs = args.batch_size
+        rec = evaluate_checkpoint(family, ep, ckpt_path, young_dir, senes_dir, young_files[:bs], senes_files[:bs],
+                                  real_y_p, real_s_p, classifier, clock_model, clock_meta, out_dir / "_smoke",
+                                  device, bs, args.seed)
+        peak = torch.cuda.max_memory_reserved() / 1024 ** 3 if torch.cuda.is_available() else float("nan")
+        shutil.rmtree(out_dir / "_smoke", ignore_errors=True)
+        print(f"[SMOKE] sweep_ldm_val {family} ep{ep} bs={bs}: acc {rec['overall_acc']:.1f} "
+              f"time {time.time() - t0:.0f}s peak reserved {peak:.2f} GB", flush=True)
+        return
     for idx, (family, ep, ckpt_path) in enumerate(jobs, 1):
         if (family, ep) in done_keys:
             print(f"[{idx}/{len(jobs)}] Skipping cached {family} Ep {ep}", flush=True)
